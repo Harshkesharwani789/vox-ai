@@ -1,24 +1,12 @@
+
 services:
   - type: web
-    name: vox-ai
+    name: vox-ai-app
     runtime: docker
     plan: free
     region: singapore
     dockerfilePath: ./Dockerfile
-    dockerContext: .
     healthCheckPath: /api/health
     envVars:
       - key: GROQ_API_KEY
         sync: false
-      - key: GROQ_CHAT_MODEL
-        value: openai/gpt-oss-20b
-      - key: GROQ_FALLBACK_CHAT_MODELS
-        value: openai/gpt-oss-120b,qwen/qwen3.8-27b
-      - key: GROQ_WHISPER_MODEL
-        value: whisper-large-v3-turbo
-      - key: GROQ_FALLBACK_WHISPER_MODELS
-        value: whisper-large-v3
-      - key: GROQ_TTS_MODEL
-        value: canopylabs/orpheus-v1-english
-      - key: MAX_AUDIO_BYTES
-        value: "26214400"
