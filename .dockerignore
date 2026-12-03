@@ -1,0 +1,15 @@
+.git
+.github
+**/__pycache__
+**/*.pyc
+**/.venv
+**/venv
+**/node_modules
+**/dist
+backend/.env
+.env
+.env.*
+!backend/.env.example
+.DS_Store
+.vscode
+.idea
