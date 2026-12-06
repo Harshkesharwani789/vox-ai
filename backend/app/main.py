@@ -700,7 +700,7 @@ def create_transcription_with_fallback(filename: str, content: bytes) -> tuple[s
     return provider.transcribe(filename=filename, content=content)
 
 
-def create_tts(text: str, voice: str, language: str | None = None) -> bytes:
+def create_tts_with_provider(text: str, voice: str, language: str | None = None) -> tuple[bytes, str]:
     """Synthesize speech: Kokoro (local/free) first, Groq Orpheus as fallback.
 
     Groq voices are English-only, so for non-English speech a Kokoro
@@ -714,7 +714,7 @@ def create_tts(text: str, voice: str, language: str | None = None) -> bytes:
         if not provider.available:
             continue
         try:
-            return provider.tts(text=text, voice=voice, language=language)
+            return provider.tts(text=text, voice=voice, language=language), provider_name
         except Exception as exc:  # noqa: BLE001 - fall through to next TTS provider
             last_error = exc
             logger.warning("TTS provider %s failed: %s", provider_name, exc)
@@ -723,6 +723,11 @@ def create_tts(text: str, voice: str, language: str | None = None) -> bytes:
     if last_error:
         raise RuntimeError(f"All TTS providers failed. Last error: {last_error}")
     raise RuntimeError("No TTS provider is available. Install Kokoro (backend/requirements-kokoro.txt) or set GROQ_API_KEY.")
+
+
+def create_tts(text: str, voice: str, language: str | None = None) -> bytes:
+    audio_bytes, _provider_name = create_tts_with_provider(text, voice, language)
+    return audio_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1656,10 +1661,14 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
 @app.post("/api/speech")
 async def speech(request: SpeechRequest) -> Response:
     try:
-        audio_bytes = create_tts(request.text, request.voice, request.language)
+        audio_bytes, tts_provider = create_tts_with_provider(request.text, request.voice, request.language)
     except Exception as exc:
         raise _provider_error(exc) from exc
-    return Response(content=audio_bytes, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    return Response(
+        content=audio_bytes,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store", "X-VOX-TTS-Provider": tts_provider},
+    )
 
 
 @app.post("/api/transcribe")

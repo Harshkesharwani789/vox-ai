@@ -20,6 +20,11 @@ import AudioVisualizer from './AudioVisualizer.jsx';
 import { getHealth, sendChat, synthesizeSpeech, transcribeAudio } from './api.js';
 
 const STORAGE_KEY = 'vox-ai-conversation-v3';
+// v2 keys intentionally supersede the pre-Kokoro settings. The old
+// 'vox-ai-voice-engine' value ('system') would otherwise keep existing
+// browsers on the device voice forever, ignoring the new Kokoro default.
+const VOICE_ENGINE_STORAGE_KEY = 'vox-ai-voice-engine-v2';
+const NEURAL_VOICE_STORAGE_KEY = 'vox-ai-neural-voice-v2';
 
 // Kokoro (local, free) voices. The backend maps the selected gender to the
 // spoken language's Kokoro voice, so these ids are also used for Hindi,
@@ -189,8 +194,11 @@ export default function App() {
   const [sdkReady, setSdkReady] = useState(true);
   const [voiceReplies, setVoiceReplies] = useState(true);
   const [voiceGender, setVoiceGender] = useState(() => localStorage.getItem('vox-ai-voice-gender') === 'male' ? 'male' : 'female');
-  const [neuralVoice, setNeuralVoice] = useState(() => localStorage.getItem('vox-ai-neural-voice') || 'af_heart');
-  const [voiceEngine, setVoiceEngine] = useState(() => localStorage.getItem('vox-ai-voice-engine') || 'neural');
+  const [neuralVoice, setNeuralVoice] = useState(() => localStorage.getItem(NEURAL_VOICE_STORAGE_KEY) || 'af_heart');
+  const [voiceEngine, setVoiceEngine] = useState(() => {
+    const saved = localStorage.getItem(VOICE_ENGINE_STORAGE_KEY);
+    return saved === 'system' || saved === 'neural' ? saved : 'neural';
+  });
   const [browserVoices, setBrowserVoices] = useState([]);
   const [analyser, setAnalyser] = useState(null);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -249,11 +257,11 @@ export default function App() {
   }, [voiceGender]);
 
   useEffect(() => {
-    localStorage.setItem('vox-ai-voice-engine', voiceEngine);
+    localStorage.setItem(VOICE_ENGINE_STORAGE_KEY, voiceEngine);
   }, [voiceEngine]);
 
   useEffect(() => {
-    localStorage.setItem('vox-ai-neural-voice', neuralVoice);
+    localStorage.setItem(NEURAL_VOICE_STORAGE_KEY, neuralVoice);
   }, [neuralVoice]);
 
   useEffect(() => {
@@ -338,9 +346,14 @@ export default function App() {
     if (useKokoro) {
       try {
         const chunks = splitSpeechText(cleanText);
+        let fallbackNoticeShown = false;
         for (const chunk of chunks) {
           if (token !== playbackTokenRef.current) return;
           const audioBlob = await synthesizeSpeech(chunk, neuralVoice, language);
+          if (audioBlob.ttsProvider && audioBlob.ttsProvider !== 'kokoro' && !fallbackNoticeShown) {
+            fallbackNoticeShown = true;
+            setError(`Kokoro was unavailable, so the ${audioBlob.ttsProvider} voice was used for this reply.`);
+          }
           if (token !== playbackTokenRef.current) return;
 
           const objectUrl = URL.createObjectURL(audioBlob);

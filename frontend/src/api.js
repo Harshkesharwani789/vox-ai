@@ -89,7 +89,10 @@ export async function synthesizeSpeech(text, voice = 'af_heart', language = 'en'
     body: JSON.stringify({ text, voice, language }),
   });
   if (!response.ok) throw new Error(await readError(response));
-  return response.blob();
+  const blob = await response.blob();
+  // Expose which engine synthesized the audio (kokoro/groq) for diagnostics.
+  try { blob.ttsProvider = response.headers.get('x-vox-tts-provider'); } catch { /* Blob may be non-extensible. */ }
+  return blob;
 }
 
 export function transcribeAudio(blob, filename = 'recording.webm') {
