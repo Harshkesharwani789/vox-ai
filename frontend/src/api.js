@@ -82,11 +82,11 @@ export function sendChat({ message, history, mode, targetLanguage }) {
   });
 }
 
-export async function synthesizeSpeech(text, voice = 'autumn') {
+export async function synthesizeSpeech(text, voice = 'af_heart', language = 'en') {
   const response = await fetchApi('/speech', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, voice }),
+    body: JSON.stringify({ text, voice, language }),
   });
   if (!response.ok) throw new Error(await readError(response));
   return response.blob();

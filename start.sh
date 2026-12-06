@@ -2,7 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+# Prefer Python 3.12/3.11/3.10 when creating the venv: Kokoro TTS needs
+# <3.13, while 3.13+ remains usable for the API with Groq/device voices.
+PYTHON_BIN="${PYTHON_BIN:-}"
+if [ -z "$PYTHON_BIN" ]; then
+  for candidate in python3.12 python3.11 python3.10 python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then PYTHON_BIN="$candidate"; break; fi
+  done
+fi
 
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   echo "Python 3.10+ is required. Install Python and run this script again."
@@ -55,6 +62,11 @@ echo "[2/4] Checking backend packages..."
 if ! "$VENV_PYTHON" -c "import fastapi, uvicorn, dotenv, multipart, groq, httpx" >/dev/null 2>&1; then
   "$VENV_PYTHON" -m pip install --upgrade pip
   "$VENV_PYTHON" -m pip install -r "$ROOT_DIR/backend/requirements.txt"
+fi
+if ! "$VENV_PYTHON" -c "import kokoro, soundfile" >/dev/null 2>&1; then
+  echo "Installing Kokoro TTS (free local voices; Python 3.10-3.12 required)..."
+  "$VENV_PYTHON" -m pip install -r "$ROOT_DIR/backend/requirements-kokoro.txt" \
+    || echo "Warning: Kokoro install failed (needs Python 3.10-3.12). VOX will use Groq/device voices."
 fi
 
 if [ ! -f "$ROOT_DIR/backend/.env" ]; then

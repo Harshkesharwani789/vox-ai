@@ -1,13 +1,21 @@
-"""VOX AI backend: chat, live search, weather, currency, calculator and speech."""
+"""VOX AI backend: chat, live search, weather, currency, calculator and speech.
+
+Multi-provider LLM with automatic fallback: Grok → OpenRouter → Gemini.
+All keys live in backend/.env. Never commit secrets.
+"""
 from __future__ import annotations
 
 import ast
+import importlib.util
+import io
 import json
 import logging
 import math
 import operator
 import os
 import re
+import threading
+import wave
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -20,22 +28,47 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger("vox.ai")
+
+# ---------------------------------------------------------------------------
+# Optional provider SDKs
+# ---------------------------------------------------------------------------
+
 try:
     from groq import Groq
-except ImportError:  # Keep health/docs available before packages are installed.
+except ImportError:  # pragma: no cover - keep health/docs available
     Groq = None  # type: ignore[assignment,misc]
+
+try:
+    from openai import OpenAI
+except ImportError:  # pragma: no cover
+    OpenAI = None  # type: ignore[assignment,misc]
+
+try:
+    import google.generativeai as genai
+except ImportError:  # pragma: no cover
+    genai = None  # type: ignore[assignment,misc]
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(APP_ROOT / ".env")
-# In local development APP_ROOT is ./backend; in Docker it is /app.
 PROJECT_ROOT = APP_ROOT.parent if (APP_ROOT.parent / "frontend").is_dir() else APP_ROOT
 
-_raw_key = os.getenv("GROQ_API_KEY", "").strip()
-if not _raw_key or any(marker in _raw_key.lower() for marker in ("your_", "replace_me", "paste_key")):
-    GROQ_API_KEY = ""
-else:
-    GROQ_API_KEY = _raw_key
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def _clean_key(raw: str | None) -> str:
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    if any(marker in cleaned.lower() for marker in ("your_", "replace_me", "paste_key", "sk-...")):
+        return ""
+    return cleaned
+
+GROQ_API_KEY = _clean_key(os.getenv("GROQ_API_KEY"))
+OPENROUTER_API_KEY = _clean_key(os.getenv("OPENROUTER_API_KEY"))
+GEMINI_API_KEY = _clean_key(os.getenv("GEMINI_API_KEY"))
 
 CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b").strip()
 FALLBACK_CHAT_MODELS = [
@@ -46,6 +79,35 @@ FALLBACK_CHAT_MODELS = [
     ).split(",")
     if item.strip()
 ]
+
+# Provider preference order (comma-separated). Example: groq,openrouter,gemini
+PROVIDER_ORDER = [
+    p.strip().lower()
+    for p in os.getenv("LLM_PROVIDER_ORDER", "groq,openrouter,gemini").split(",")
+    if p.strip() in {"groq", "openrouter", "gemini"}
+] or ["groq", "openrouter", "gemini"]
+
+# OpenRouter model preferences (used when OpenRouter is the active provider)
+OPENROUTER_CHAT_MODEL = os.getenv(
+    "OPENROUTER_CHAT_MODEL", "openai/gpt-oss-20b"
+).strip()
+OPENROUTER_FALLBACK_MODELS = [
+    item.strip()
+    for item in os.getenv(
+        "OPENROUTER_FALLBACK_MODELS",
+        "anthropic/claude-3-haiku,meta-llama/llama-3.1-8b-instruct",
+    ).split(",")
+    if item.strip()
+]
+
+# Gemini model preferences
+GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_FALLBACK_MODELS = [
+    item.strip()
+    for item in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-flash-latest").split(",")
+    if item.strip()
+]
+
 BROWSER_SEARCH_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
 WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip()
 FALLBACK_WHISPER_MODELS = [
@@ -54,30 +116,625 @@ FALLBACK_WHISPER_MODELS = [
     if item.strip()
 ]
 TTS_MODEL = os.getenv("GROQ_TTS_MODEL", "canopylabs/orpheus-v1-english").strip()
+
+# Kokoro TTS (local, free, multilingual). Requires the optional `kokoro`
+# package (see backend/requirements-kokoro.txt, Python 3.10-3.12). When it
+# is not installed, TTS falls back to Groq Orpheus and then the browser voice.
+KOKORO_TTS_ENABLED = os.getenv("KOKORO_TTS_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
+TTS_PROVIDER_ORDER = [
+    p.strip().lower()
+    for p in os.getenv("TTS_PROVIDER_ORDER", "kokoro,groq").split(",")
+    if p.strip() in {"kokoro", "groq"}
+] or ["kokoro", "groq"]
+KOKORO_SAMPLE_RATE = 24000
+# Old Groq Orpheus voice ids -> Kokoro equivalents (backwards compatibility
+# for browsers with a saved voice preference).
+KOKORO_LEGACY_VOICE_MAP = {
+    "autumn": "af_heart",
+    "diana": "af_bella",
+    "hannah": "af_sarah",
+    "austin": "am_michael",
+    "daniel": "am_adam",
+    "troy": "am_echo",
+}
+KOKORO_TO_GROQ_VOICE_MAP = {voice: legacy for legacy, voice in KOKORO_LEGACY_VOICE_MAP.items()}
+# Default Kokoro voices per language code: (female, male). Verified against
+# the hexgrad/Kokoro-82M voice catalogue (French ships a female voice only).
+KOKORO_LANG_DEFAULTS: dict[str, tuple[str, str]] = {
+    "a": ("af_heart", "am_michael"),    # American English
+    "b": ("bf_emma", "bm_george"),      # British English
+    "e": ("ef_dora", "em_alex"),        # Spanish
+    "f": ("ff_siwis", "ff_siwis"),      # French
+    "h": ("hf_alpha", "hm_omega"),      # Hindi
+    "i": ("if_sara", "im_nicola"),      # Italian
+    "j": ("jf_alpha", "jm_kumo"),       # Japanese
+    "p": ("pf_dora", "pm_alex"),        # Brazilian Portuguese
+    "z": ("zf_xiaobei", "zm_yunjian"),  # Mandarin Chinese
+}
+_KOKORO_LANG_BY_NAME = {
+    "english": "a", "hindi": "h", "spanish": "e", "french": "f",
+    "italian": "i", "japanese": "j", "portuguese": "p", "chinese": "z", "mandarin": "z",
+}
+
+
+def _kokoro_lang_code(language: str | None) -> str:
+    """Map a BCP-47 locale or language name to a Kokoro pipeline lang_code."""
+    raw = (language or "").strip().lower().replace("_", "-")
+    if not raw:
+        return "a"
+    if raw in _KOKORO_LANG_BY_NAME:
+        return _KOKORO_LANG_BY_NAME[raw]
+    primary = raw.split("-")[0]
+    if primary == "en":
+        return "b" if raw in {"en-gb", "en-ie"} else "a"
+    return {
+        "hi": "h", "es": "e", "fr": "f", "it": "i",
+        "ja": "j", "pt": "p", "zh": "z",
+    }.get(primary, "a")
+
+
+def _resolve_kokoro_voice(voice: str | None, language: str | None) -> tuple[str, str]:
+    """Resolve a requested voice + language to (kokoro lang_code, voice id).
+
+    Keeps the requested voice when it belongs to the target language;
+    otherwise keeps its gender and picks that language's default voice.
+    """
+    requested = KOKORO_LEGACY_VOICE_MAP.get((voice or "").strip().lower(), (voice or "").strip())
+    lang_code = _kokoro_lang_code(language)
+    if (
+        len(requested) >= 2
+        and requested[0] == lang_code
+        and requested[1] in {"f", "m"}
+    ):
+        return lang_code, requested
+    female = not (len(requested) >= 2 and requested[1] == "m")
+    defaults = KOKORO_LANG_DEFAULTS[lang_code]
+    return lang_code, defaults[0] if female else defaults[1]
+
+
+def _groq_voice_for(voice: str | None) -> str:
+    """Map a Kokoro voice id back to a Groq Orpheus voice (English fallback)."""
+    requested = (voice or "").strip().lower()
+    if requested in KOKORO_TO_GROQ_VOICE_MAP:
+        return KOKORO_TO_GROQ_VOICE_MAP[requested]
+    if requested in KOKORO_LEGACY_VOICE_MAP:
+        return requested
+    return "autumn" if not requested.startswith("am") else "austin"
 MAX_AUDIO_BYTES = max(1_000_000, min(int(os.getenv("MAX_AUDIO_BYTES", str(25 * 1024 * 1024))), 100 * 1024 * 1024))
 
-client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY and Groq is not None else None
+HTTP_TIMEOUT = httpx.Timeout(18.0, connect=8.0)
+
+# ---------------------------------------------------------------------------
+# Provider abstractions
+# ---------------------------------------------------------------------------
 
 
-def require_groq():
-    """Return the configured Groq client or raise an actionable API error."""
-    if Groq is None:
-        raise HTTPException(
-            status_code=503,
-            detail="The Groq Python package is not installed. Install backend/requirements.txt.",
+class LLMProvider:
+    """Base interface for LLM providers."""
+
+    name: str = "base"
+    available: bool = False
+
+    def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        max_completion_tokens: int = 1400,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def transcribe(self, *, filename: str, content: bytes) -> tuple[str, str]:
+        raise NotImplementedError
+
+    def tts(self, *, text: str, voice: str, language: str | None = None) -> bytes:
+        raise NotImplementedError
+
+
+class GroqProvider(LLMProvider):
+    name = "groq"
+
+    def __init__(self) -> None:
+        self.available = bool(GROQ_API_KEY and Groq is not None)
+        self.client = Groq(api_key=GROQ_API_KEY) if self.available else None
+
+    def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        max_completion_tokens: int = 1400,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("Groq provider is not configured (missing GROQ_API_KEY or groq package).")
+        model_id = model or CHAT_MODEL
+        args: dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "max_completion_tokens": max_completion_tokens,
+        }
+        if tools is not None:
+            args["tools"] = tools
+        if tool_choice is not None:
+            args["tool_choice"] = tool_choice
+        result = self.client.chat.completions.create(**args)
+        return {
+            "model": getattr(result, "model", None) or model_id,
+            "content": result.choices[0].message.content or "",
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": call.type,
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments or "{}",
+                    },
+                }
+                for call in (result.choices[0].message.tool_calls or [])
+            ],
+            "provider": self.name,
+        }
+
+    def transcribe(self, *, filename: str, content: bytes) -> tuple[str, str]:
+        if not self.available:
+            raise RuntimeError("Groq provider is not configured.")
+        candidates = [WHISPER_MODEL, *FALLBACK_WHISPER_MODELS]
+        last_error: Exception | None = None
+        for model in candidates:
+            try:
+                result = self.client.audio.transcriptions.create(
+                    file=(filename, content),
+                    model=model,
+                    response_format="json",
+                )
+                return (getattr(result, "text", "") or "", model)
+            except Exception as exc:
+                last_error = exc
+        if last_error:
+            raise last_error
+        raise RuntimeError("No transcription model is configured.")
+
+    def tts(self, *, text: str, voice: str, language: str | None = None) -> bytes:
+        if not self.available:
+            raise RuntimeError("Groq provider is not configured.")
+        audio = self.client.audio.speech.create(
+            model=TTS_MODEL,
+            voice=_groq_voice_for(voice),
+            input=text,
+            response_format="wav",
         )
-    if client is None:
-        raise HTTPException(
-            status_code=503,
-            detail="GROQ_API_KEY is missing. Add it to backend/.env or the hosting environment variables.",
+        content = getattr(audio, "content", None)
+        if content is None and hasattr(audio, "read"):
+            content = audio.read()
+        if not content:
+            raise RuntimeError("TTS provider returned an empty audio response.")
+        return content
+
+
+class KokoroProvider(LLMProvider):
+    """Local Kokoro-82M TTS: free, natural, multilingual, runs on CPU.
+
+    The `kokoro` package pulls in torch, so it is imported lazily and only
+    when installed/needed (see backend/requirements-kokoro.txt). Pipelines
+    are cached per language; the model itself downloads once from Hugging
+    Face on first use. Generation is serialized with a lock because a
+    single pipeline is not safe to drive from concurrent threads.
+    """
+
+    name = "kokoro"
+
+    def __init__(self) -> None:
+        self.available = bool(
+            KOKORO_TTS_ENABLED and importlib.util.find_spec("kokoro") is not None
         )
-    return client
+        self._pipelines: dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    def _pipeline(self, lang_code: str) -> Any:
+        pipeline = self._pipelines.get(lang_code)
+        if pipeline is None:
+            from kokoro import KPipeline
+
+            pipeline = KPipeline(lang_code=lang_code)
+            self._pipelines[lang_code] = pipeline
+        return pipeline
+
+    def tts(self, *, text: str, voice: str, language: str | None = None) -> bytes:
+        if not self.available:
+            raise RuntimeError(
+                "Kokoro TTS is not available (install backend/requirements-kokoro.txt; needs Python 3.10-3.12)."
+            )
+        lang_code, voice_id = _resolve_kokoro_voice(voice, language)
+        with self._lock:
+            pipeline = self._pipeline(lang_code)
+            segments: list[Any] = []
+            for _graphemes, _phonemes, audio in pipeline(text, voice=voice_id):
+                if audio is not None and len(audio) > 0:
+                    segments.append(audio)
+        if not segments:
+            raise RuntimeError("Kokoro TTS returned no audio.")
+        import numpy as np
+
+        samples = np.concatenate(segments).astype("float32")
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(KOKORO_SAMPLE_RATE)
+            wav_file.writeframes(pcm)
+        return buffer.getvalue()
+
+
+class OpenRouterProvider(LLMProvider):
+    name = "openrouter"
+
+    def __init__(self) -> None:
+        self.available = bool(OPENROUTER_API_KEY and OpenAI is not None)
+        self.client = (
+            OpenAI(
+                api_key=OPENROUTER_API_KEY,
+                base_url="https://openrouter.ai/api/v1",
+                default_headers={
+                    "HTTP-Referer": "https://vox-ai.local",
+                    "X-Title": "VOX AI",
+                },
+            )
+            if self.available
+            else None
+        )
+
+    def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        max_completion_tokens: int = 1400,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("OpenRouter provider is not configured (missing OPENROUTER_API_KEY or openai package).")
+        model_id = model or OPENROUTER_CHAT_MODEL
+        args: dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": max_completion_tokens,
+        }
+        if tools is not None:
+            args["tools"] = tools
+        if tool_choice is not None:
+            args["tool_choice"] = tool_choice
+        result = self.client.chat.completions.create(**args)
+        return {
+            "model": getattr(result, "model", None) or model_id,
+            "content": result.choices[0].message.content or "",
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": call.type,
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments or "{}",
+                    },
+                }
+                for call in (result.choices[0].message.tool_calls or [])
+            ],
+            "provider": self.name,
+        }
+
+    def transcribe(self, *, filename: str, content: bytes) -> tuple[str, str]:
+        # OpenRouter does not offer transcription; fall back to Groq if available.
+        raise RuntimeError("OpenRouter does not provide transcription.")
+
+    def tts(self, *, text: str, voice: str, language: str | None = None) -> bytes:
+        raise RuntimeError("OpenRouter does not provide TTS.")
+
+
+class GeminiProvider(LLMProvider):
+    name = "gemini"
+
+    def __init__(self) -> None:
+        self.available = bool(GEMINI_API_KEY and genai is not None)
+        if self.available:
+            genai.configure(api_key=GEMINI_API_KEY)
+
+    def _to_gemini_tools(
+        self, tools: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if not tools:
+            return None
+        gemini_tools = []
+        for tool in tools:
+            if tool.get("type") == "function":
+                fn = tool["function"]
+                gemini_tools.append({
+                    "function_declarations": [{
+                        "name": fn["name"],
+                        "description": fn.get("description", ""),
+                        "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+                    }]
+                })
+            # browser_search is Groq-specific; skip for Gemini.
+        return gemini_tools or None
+
+    def _from_gemini_tool_calls(
+        self, candidate: Any
+    ) -> list[dict[str, Any]]:
+        tool_calls: list[dict[str, Any]] = []
+        try:
+            parts = candidate.content.parts or []
+        except AttributeError:
+            return tool_calls
+        for part in parts:
+            # NOTE: proto-backed Parts return a default (empty) FunctionCall
+            # object for plain-text parts rather than None, so presence of
+            # the attribute is not enough -- a real call has a name.
+            fc = getattr(part, "function_call", None)
+            if fc is None or not getattr(fc, "name", ""):
+                continue
+            raw_args = getattr(fc, "args", None)
+            try:
+                arguments = json.dumps(dict(raw_args)) if raw_args else "{}"
+            except (TypeError, ValueError):
+                arguments = "{}"
+            tool_calls.append({
+                "id": getattr(fc, "id", None) or f"call_{abs(hash(str(fc))) % 10**12}",
+                "type": "function",
+                "function": {
+                    "name": fc.name,
+                    "arguments": arguments,
+                },
+            })
+        return tool_calls
+
+    def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        max_completion_tokens: int = 1400,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("Gemini provider is not configured (missing GEMINI_API_KEY or google-generativeai package).")
+        model_id = model or GEMINI_CHAT_MODEL
+        model = genai.GenerativeModel(
+            model_id,
+            tools=self._to_gemini_tools(tools),
+        )
+
+        # Convert OpenAI-style messages to Gemini format
+        gemini_history: list[dict[str, Any]] = []
+        system_instruction = ""
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "") or ""
+            if role == "system":
+                system_instruction = content + "\n" + system_instruction
+                continue
+            gemini_role = "model" if role == "assistant" else "user"
+            gemini_history.append({"role": gemini_role, "parts": [{"text": content}]})
+
+        if system_instruction:
+            model = genai.GenerativeModel(
+                model_id,
+                system_instruction=system_instruction,
+                tools=self._to_gemini_tools(tools),
+            )
+
+        generation_config = genai.types.GenerationConfig(
+            max_output_tokens=max_completion_tokens,
+            temperature=0.7,
+        )
+
+        tool_choice_gemini = None
+        if tool_choice == "required":
+            tool_choice_gemini = "ANY"
+        elif tool_choice == "none":
+            tool_choice_gemini = "NONE"
+
+        result = model.generate_content(
+            gemini_history,
+            generation_config=generation_config,
+            tool_config={"function_calling_config": {"mode": tool_choice_gemini}} if tool_choice_gemini else None,
+        )
+
+        text = ""
+        try:
+            text = result.text or ""
+        except Exception:
+            text = ""
+
+        tool_calls = self._from_gemini_tool_calls(result.candidates[0] if result.candidates else result)
+
+        return {
+            "model": model_id,
+            "content": text,
+            "tool_calls": tool_calls,
+            "provider": self.name,
+        }
+
+    def transcribe(self, *, filename: str, content: bytes) -> tuple[str, str]:
+        # Gemini does not offer transcription via this SDK path; fall back to Groq.
+        raise RuntimeError("Gemini does not provide transcription.")
+
+    def tts(self, *, text: str, voice: str, language: str | None = None) -> bytes:
+        raise RuntimeError("Gemini does not provide TTS.")
+
+
+# ---------------------------------------------------------------------------
+# Provider registry and fallback chain
+# ---------------------------------------------------------------------------
+
+_PROVIDERS: dict[str, LLMProvider] = {}
+
+
+def _get_provider(name: str) -> LLMProvider:
+    if name not in _PROVIDERS:
+        if name == "groq":
+            _PROVIDERS[name] = GroqProvider()
+        elif name == "kokoro":
+            _PROVIDERS[name] = KokoroProvider()
+        elif name == "openrouter":
+            _PROVIDERS[name] = OpenRouterProvider()
+        elif name == "gemini":
+            _PROVIDERS[name] = GeminiProvider()
+        else:
+            raise ValueError(f"Unknown provider: {name}")
+    return _PROVIDERS[name]
+
+
+def _should_fallback(exc: Exception) -> bool:
+    """Decide whether to fall back to the next provider/model."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    try:
+        status_int = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status_int = None
+
+    message = str(exc).lower()
+    if status_int in {429, 401, 403} or status_int is not None and status_int >= 500:
+        return True
+    return any(
+        term in message
+        for term in (
+            "rate limit", "quota", "model_not_found", "model not found",
+            "decommissioned", "model is unavailable", "unsupported model",
+            "api key", "authentication", "invalid api key",
+        )
+    )
+
+
+def _http_status(exc: Exception) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _chat_model_candidates(provider_name: str, browser_search: bool = False) -> list[tuple[str, str]]:
+    """Return [(provider, model), ...] candidates for the given provider."""
+    if provider_name == "groq":
+        models = list(dict.fromkeys([CHAT_MODEL, *FALLBACK_CHAT_MODELS]))
+        if browser_search:
+            models = [m for m in models if m in BROWSER_SEARCH_MODELS]
+            if not models:
+                models = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+        return [("groq", m) for m in models]
+
+    if provider_name == "openrouter":
+        models = list(dict.fromkeys([OPENROUTER_CHAT_MODEL, *OPENROUTER_FALLBACK_MODELS]))
+        return [("openrouter", m) for m in models]
+
+    if provider_name == "gemini":
+        models = list(dict.fromkeys([GEMINI_CHAT_MODEL, *GEMINI_FALLBACK_MODELS]))
+        return [("gemini", m) for m in models]
+
+    return []
+
+
+def create_chat_completion_with_fallback(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+    max_completion_tokens: int = 1400,
+    browser_search: bool = False,
+) -> dict[str, Any]:
+    """Try providers in order, then models within each provider, with fallback on errors."""
+    last_error: Exception | None = None
+    attempted: list[str] = []
+
+    for provider_name in PROVIDER_ORDER:
+        provider = _get_provider(provider_name)
+        if not provider.available:
+            continue
+        candidates = _chat_model_candidates(provider_name, browser_search=browser_search)
+        for model_provider, model_id in candidates:
+            attempted.append(f"{model_provider}:{model_id}")
+            try:
+                result = provider.chat_completion(
+                    messages=messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    max_completion_tokens=max_completion_tokens,
+                    model=model_id,
+                )
+                if len(attempted) > 1:
+                    logger.warning("Fallback activated: %s", result.get("provider", model_provider))
+                return result
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Provider %s model %s failed (status=%s); trying next.",
+                    model_provider, model_id, _http_status(exc),
+                )
+                if not _should_fallback(exc):
+                    # Non-retryable error from this provider; try next provider
+                    break
+
+    detail = f"All LLM providers failed. Last error: {last_error}"
+    if last_error:
+        detail += f" (attempted: {', '.join(attempted)})"
+    raise RuntimeError(detail)
+
+
+def create_transcription_with_fallback(filename: str, content: bytes) -> tuple[str, str]:
+    """Transcription only works via Groq (with model fallback inside)."""
+    provider = _get_provider("groq")
+    if not provider.available:
+        raise RuntimeError("Transcription requires Groq (GROQ_API_KEY).")
+    return provider.transcribe(filename=filename, content=content)
+
+
+def create_tts(text: str, voice: str, language: str | None = None) -> bytes:
+    """Synthesize speech: Kokoro (local/free) first, Groq Orpheus as fallback.
+
+    Groq voices are English-only, so for non-English speech a Kokoro
+    failure propagates instead -- the frontend then falls back to a
+    device voice in the correct language.
+    """
+    lang_code = _kokoro_lang_code(language)
+    last_error: Exception | None = None
+    for provider_name in TTS_PROVIDER_ORDER:
+        provider = _get_provider(provider_name)
+        if not provider.available:
+            continue
+        try:
+            return provider.tts(text=text, voice=voice, language=language)
+        except Exception as exc:  # noqa: BLE001 - fall through to next TTS provider
+            last_error = exc
+            logger.warning("TTS provider %s failed: %s", provider_name, exc)
+            if provider_name == "kokoro" and lang_code not in {"a", "b"}:
+                break
+    if last_error:
+        raise RuntimeError(f"All TTS providers failed. Last error: {last_error}")
+    raise RuntimeError("No TTS provider is available. Install Kokoro (backend/requirements-kokoro.txt) or set GROQ_API_KEY.")
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
 
 app = FastAPI(
     title="VOX AI API",
-    version="3.1.0",
-    description="Personal voice assistant with live search and callable tools.",
+    version="3.2.0",
+    description="Personal voice assistant with live search and callable tools. Multi-provider: Groq, OpenRouter, Gemini.",
 )
+
 LOCAL_CORS_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -117,7 +774,10 @@ class ChatRequest(BaseModel):
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=200)
-    voice: Literal["autumn", "diana", "hannah", "austin", "daniel", "troy"] = "autumn"
+    # Kokoro voice ids (e.g. af_heart, hf_alpha) plus legacy Groq Orpheus
+    # names; unknown ids resolve to a sensible default per language/gender.
+    voice: str = Field(default="af_heart", min_length=1, max_length=40)
+    language: str = Field(default="en", min_length=2, max_length=20)
 
 
 # ---------------------------------------------------------------------------
@@ -241,13 +901,11 @@ TOOL_CATALOGUE = [
 # Shared HTTP/geocoding helpers
 # ---------------------------------------------------------------------------
 
-HTTP_TIMEOUT = httpx.Timeout(18.0, connect=8.0)
-
 
 def _http_get(url: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         with httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True) as http:
-            response = http.get(url, params=params, headers={"User-Agent": "VOX-AI/3.1"})
+            response = http.get(url, params=params, headers={"User-Agent": "VOX-AI/3.2"})
             response.raise_for_status()
             return response.json()
     except httpx.HTTPStatusError as exc:
@@ -292,7 +950,6 @@ def _weather_description(code: int) -> str:
 
 
 def get_current_weather(location: str) -> dict[str, Any]:
-    """Current conditions from Open-Meteo's weather model, not a local station reading."""
     place = _geocode(location)
     data = _http_get(
         "https://api.open-meteo.com/v1/forecast",
@@ -405,7 +1062,6 @@ def get_current_time(timezone: str | None = None) -> dict[str, str]:
         "iso_datetime": now.isoformat(),
         "readable": now.strftime("%A, %d %B %Y at %I:%M:%S %p"),
     }
-
 
 
 def convert_currency(amount: float, from_currency: str, to_currency: str) -> dict[str, Any]:
@@ -545,7 +1201,6 @@ def execute_local_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_mode_for_query(message: str) -> str | None:
     text = message.lower()
-    # Route named data domains before the broad current-information matcher.
     if re.search(r"\b(air quality|aqi|pollution|pm2.?5|pm10)\b", text):
         return "air"
     if re.search(r"\b(weather|forecast|rain|temperature|wind|sunrise|sunset)\b", text):
@@ -614,157 +1269,49 @@ def _tools_for_request(mode: str, tool_mode: str | None) -> tuple[list[dict[str,
     return [BROWSER_SEARCH_TOOL, *FUNCTION_TOOLS], "auto"
 
 
-def _http_status(exc: Exception) -> int | None:
-    """Read the HTTP status from Groq SDK exceptions."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        response = getattr(exc, "response", None)
-        status = getattr(response, "status_code", None)
-    try:
-        return int(status) if status is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _should_try_fallback(exc: Exception) -> bool:
-    """Only fall back for quota, transient server, or unavailable-model errors."""
-    status = _http_status(exc)
-    message = str(exc).lower()
-    return (
-        status == 429
-        or (status is not None and status >= 500)
-        or any(term in message for term in (
-            "model_not_found", "model not found", "decommissioned",
-            "model is unavailable", "unsupported model",
-        ))
-    )
-
-
-def _chat_model_candidates(browser_search: bool = False) -> list[str]:
-    candidates = list(dict.fromkeys([CHAT_MODEL, *FALLBACK_CHAT_MODELS]))
-    if browser_search:
-        # Groq's built-in browser_search is only supported by these two models.
-        candidates = [model for model in candidates if model in BROWSER_SEARCH_MODELS]
-        if not candidates:
-            candidates = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
-    return candidates
-
-
-def _create_chat_completion_with_fallback(
-    *,
+def _run_chat_with_tools(
     messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None = None,
-    tool_choice: str | None = None,
-    max_completion_tokens: int = 1400,
-    browser_search: bool = False,
-):
-    """Try the primary model, then compatible fallbacks on quota/transient errors."""
-    groq = require_groq()
-    candidates = _chat_model_candidates(browser_search=browser_search)
-    last_error: Exception | None = None
-
-    for index, model in enumerate(candidates):
-        request_args: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_completion_tokens": max_completion_tokens,
-        }
-        if tools is not None:
-            request_args["tools"] = tools
-        if tool_choice is not None:
-            request_args["tool_choice"] = tool_choice
-
-        try:
-            result = groq.chat.completions.create(**request_args)
-            if index > 0:
-                logging.getLogger("vox.ai").warning(
-                    "Fallback model activated: %s", model
-                )
-            return result
-        except Exception as exc:
-            last_error = exc
-            if not _should_try_fallback(exc) or index == len(candidates) - 1:
-                raise
-            next_model = candidates[index + 1]
-            logging.getLogger("vox.ai").warning(
-                "Model %s failed with status %s; trying fallback %s",
-                model, _http_status(exc), next_model,
-            )
-
-    if last_error:
-        raise last_error
-    raise RuntimeError("No compatible Groq chat model is configured.")
-
-
-def _create_transcription_with_fallback(groq, filename: str, content: bytes):
-    """Try the primary Whisper model, then the configured Whisper backup."""
-    candidates = list(dict.fromkeys([WHISPER_MODEL, *FALLBACK_WHISPER_MODELS]))
-    last_error: Exception | None = None
-    for index, model in enumerate(candidates):
-        try:
-            result = groq.audio.transcriptions.create(
-                file=(filename, content),
-                model=model,
-                response_format="json",
-            )
-            return result, model
-        except Exception as exc:
-            last_error = exc
-            if not _should_try_fallback(exc) or index == len(candidates) - 1:
-                raise
-            logging.getLogger("vox.ai").warning(
-                "Transcription model %s failed with status %s; trying %s",
-                model, _http_status(exc), candidates[index + 1],
-            )
-    if last_error:
-        raise last_error
-    raise RuntimeError("No transcription model is configured.")
-
-
-def _run_chat_with_tools(messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: str) -> tuple[str, list[str], str]:
-    groq = require_groq()
+    tools: list[dict[str, Any]],
+    tool_choice: str,
+) -> tuple[str, list[str], str]:
+    """Run LLM with tool calling across the provider fallback chain."""
     tools_used: list[str] = []
     running_messages = list(messages)
     if tools and tools[0].get("type") == "browser_search" and tool_choice == "required":
-        # Browser Search is executed and orchestrated server-side by Groq.
         tools_used.append("browser_search")
 
     model_used = CHAT_MODEL
+    provider_used = "groq"
+
     for _round in range(5):
-        completion = _create_chat_completion_with_fallback(
+        completion = create_chat_completion_with_fallback(
             messages=running_messages,
             tools=tools if tools else None,
             tool_choice=tool_choice if tools else None,
             max_completion_tokens=1400,
             browser_search=any(tool.get("type") == "browser_search" for tool in tools),
         )
-        model_used = getattr(completion, "model", None) or CHAT_MODEL
-        assistant_message = completion.choices[0].message
-        tool_calls = assistant_message.tool_calls or []
+        model_used = completion.get("model", model_used) or model_used
+        provider_used = completion.get("provider", provider_used)
+        assistant_message_content = completion.get("content") or ""
+        tool_calls = completion.get("tool_calls") or []
 
         if not tool_calls:
-            answer = assistant_message.content or "I couldn't prepare a response. Please try again."
+            answer = assistant_message_content or "I couldn't prepare a response. Please try again."
             if "browser_search" not in tools_used and re.search(r"〖\d+†|【\d+†|\[\d+\]", answer):
                 tools_used.append("browser_search")
-            return answer.strip(), list(dict.fromkeys(tools_used)), model_used
+            return answer.strip(), list(dict.fromkeys(tools_used)), f"{provider_used}:{model_used}"
 
         running_messages.append({
             "role": "assistant",
-            "content": assistant_message.content,
-            "tool_calls": [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {"name": call.function.name, "arguments": call.function.arguments},
-                }
-                for call in tool_calls
-            ],
+            "content": assistant_message_content,
+            "tool_calls": tool_calls,
         })
 
         for call in tool_calls:
-            name = call.function.name
+            name = call["function"]["name"]
             try:
-                args = json.loads(call.function.arguments or "{}")
+                args = json.loads(call["function"]["arguments"] or "{}")
                 if not isinstance(args, dict):
                     raise ValueError("Tool arguments must be a JSON object.")
             except (json.JSONDecodeError, ValueError):
@@ -773,7 +1320,7 @@ def _run_chat_with_tools(messages: list[dict[str, Any]], tools: list[dict[str, A
             tools_used.append(name)
             running_messages.append({
                 "role": "tool",
-                "tool_call_id": call.id,
+                "tool_call_id": call.get("id", ""),
                 "name": name,
                 "content": json.dumps(output, ensure_ascii=False),
             })
@@ -781,31 +1328,27 @@ def _run_chat_with_tools(messages: list[dict[str, Any]], tools: list[dict[str, A
     return (
         "I gathered some information but reached the tool-call limit before completing the answer. Please ask me to continue.",
         list(dict.fromkeys(tools_used)),
-        model_used,
+        f"{provider_used}:{model_used}",
     )
 
 
 def _provider_error(exc: Exception) -> HTTPException:
-    """Map provider failures without hiding the useful diagnostic."""
     detail = str(exc)
     lowered = detail.lower()
-    logging.getLogger("vox.ai").exception("VOX provider request failed")
+    logger.exception("VOX provider request failed")
     if "429" in lowered or "rate_limit" in lowered or "rate limit" in lowered:
-        return HTTPException(status_code=429, detail="Groq rate limit reached on the configured primary and fallback models. This may be an account-wide daily quota; check Groq Console or retry after the reset.")
+        return HTTPException(status_code=429, detail="All LLM providers are rate-limited. Check Groq/OpenRouter/Gemini quotas and retry shortly.")
     if "401" in lowered or "authentication" in lowered or "invalid api key" in lowered:
-        return HTTPException(status_code=401, detail="Groq rejected the API key. Check GROQ_API_KEY in backend/.env.")
+        return HTTPException(status_code=401, detail="An LLM provider rejected the API key. Check GROQ_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY in backend/.env.")
     if "model" in lowered and ("not found" in lowered or "decommission" in lowered or "unsupported" in lowered):
-        return HTTPException(status_code=502, detail=f"Model '{CHAT_MODEL}' is unavailable. Check the current Groq model catalogue and backend/.env.")
-    if "tool" in lowered or "browser_search" in lowered:
-        # Include a short provider diagnostic so the next failure is actionable.
-        safe_detail = detail.replace(GROQ_API_KEY, "[REDACTED]") if GROQ_API_KEY else detail
-        return HTTPException(status_code=502, detail=f"Groq rejected the tool request: {safe_detail[:260]}")
+        return HTTPException(status_code=502, detail=f"Model '{CHAT_MODEL}' is unavailable across all providers. Check backend/.env model settings.")
     safe_detail = detail.replace(GROQ_API_KEY, "[REDACTED]") if GROQ_API_KEY else detail
+    safe_detail = safe_detail.replace(OPENROUTER_API_KEY, "[REDACTED]") if OPENROUTER_API_KEY else safe_detail
+    safe_detail = safe_detail.replace(GEMINI_API_KEY, "[REDACTED]") if GEMINI_API_KEY else safe_detail
     return HTTPException(status_code=502, detail=f"The AI request failed: {safe_detail[:260]}")
 
 
 def _extract_location(message: str) -> str | None:
-    """Extract a city from common phrasing such as 'weather of Sonipat'."""
     match = re.search(
         r"\b(?:in|of|for|near|around|at)\s+([A-Za-z][A-Za-z .'-]{1,65}?)"
         r"(?=\s+(?:right now|currently|today|tomorrow|this week|next week|please|now|weather|forecast|air quality)\b|[?!,;.]|$)",
@@ -817,18 +1360,13 @@ def _extract_location(message: str) -> str | None:
     location = re.sub(r"\s+", " ", match.group(1)).strip(" .,'-")
     if location.lower() in {"the", "me", "here", "there", "my location"}:
         return None
-    # Common speech-recognition misspelling for Sonipat.
     if location.lower() in {"sonipath", "sonipat"}:
         return "Sonipat, India"
     return location or None
 
 
 def _extract_direct_tool(message: str, mode: str) -> tuple[str | None, dict[str, Any] | None, str | None]:
-    """Execute deterministic tools locally instead of asking Groq to call a function.
-
-    This avoids provider tool-call validation failures for common assistant requests.
-    Returns (tool name, result, clarification/error message).
-    """
+    """Execute deterministic tools locally instead of asking Groq to call a function."""
     text = message.strip()
     lowered = text.lower()
 
@@ -914,7 +1452,6 @@ def _extract_direct_tool(message: str, mode: str) -> tuple[str | None, dict[str,
 
 
 def _format_direct_tool_result(tool_name: str, result: dict[str, Any]) -> str:
-    """Format verified tool output locally when Groq is unavailable or rate-limited."""
     if result.get("error"):
         return f"I couldn't retrieve that information. {result['error']}"
 
@@ -974,8 +1511,7 @@ def _format_direct_tool_result(tool_name: str, result: dict[str, Any]) -> str:
 
 
 def _answer_from_direct_tool(messages: list[dict[str, Any]], mode: str, tool_name: str, result: dict[str, Any]) -> str:
-    """Ask the model to phrase verified tool output; format locally if quota is unavailable."""
-    if result.get("error") or client is None:
+    if result.get("error"):
         return _format_direct_tool_result(tool_name, result)
     enriched = list(messages)
     enriched.append({
@@ -988,20 +1524,18 @@ def _answer_from_direct_tool(messages: list[dict[str, Any]], mode: str, tool_nam
         ),
     })
     try:
-        completion = _create_chat_completion_with_fallback(
+        completion = create_chat_completion_with_fallback(
             messages=enriched,
             max_completion_tokens=1000,
         )
-        answer = (completion.choices[0].message.content or "").strip()
+        answer = (completion.get("content") or "").strip()
         return answer or _format_direct_tool_result(tool_name, result)
     except Exception as exc:
-        if _should_try_fallback(exc) or _http_status(exc) in {401, 403, 429}:
-            logging.getLogger("vox.ai").warning(
-                "Using local tool-result wording because the LLM provider is unavailable: %s",
-                _http_status(exc),
-            )
-            return _format_direct_tool_result(tool_name, result)
-        raise
+        logger.warning(
+            "Using local tool-result wording because the LLM provider is unavailable: %s",
+            _http_status(exc),
+        )
+        return _format_direct_tool_result(tool_name, result)
 
 
 # ---------------------------------------------------------------------------
@@ -1013,22 +1547,49 @@ async def root():
     index_file = FRONTEND_DIST / "index.html"
     if index_file.is_file():
         return FileResponse(index_file)
-    return {"service": "VOX AI API", "version": "3.1.0", "status": "ok", "health": "/api/health", "docs": "/docs"}
+    return {"service": "VOX AI API", "version": "3.2.0", "status": "ok", "health": "/api/health", "docs": "/docs"}
 
 
 @app.get("/api/health")
 @app.get("/health", include_in_schema=False)
 async def health() -> dict[str, Any]:
+    providers_status = {}
+    for pname in PROVIDER_ORDER:
+        provider = _get_provider(pname)
+        providers_status[pname] = {
+            "available": provider.available,
+            "configured": bool({
+                "groq": GROQ_API_KEY,
+                "openrouter": OPENROUTER_API_KEY,
+                "gemini": GEMINI_API_KEY,
+            }.get(pname, "")),
+        }
     return {
         "status": "ok",
-        "provider_configured": client is not None,
-        "sdk_installed": Groq is not None,
+        # Backwards-compatible flags for clients built against the old
+        # single-provider (Groq-only) health schema. `provider_configured`
+        # is True when *any* configured provider is usable for chat.
+        "provider_configured": any(item["available"] for item in providers_status.values()),
+        "any_provider_configured": any(item["configured"] for item in providers_status.values()),
+        "neural_tts_available": any(
+            _get_provider(name).available for name in TTS_PROVIDER_ORDER
+        ),
+        "tts_provider_order": TTS_PROVIDER_ORDER,
+        "tts_providers": {
+            name: _get_provider(name).available for name in ("kokoro", "groq")
+        },
+        "provider_order": PROVIDER_ORDER,
+        "providers": providers_status,
+        "sdk_installed": {
+            "groq": Groq is not None,
+            "openai": OpenAI is not None,
+            "google_generativeai": genai is not None,
+        },
         "chat_model": CHAT_MODEL,
         "fallback_chat_models": FALLBACK_CHAT_MODELS,
         "transcription_model": WHISPER_MODEL,
         "fallback_transcription_models": FALLBACK_WHISPER_MODELS,
         "neural_tts_model": TTS_MODEL,
-        "neural_tts_available": client is not None,
         "tools_enabled": [item["id"] for item in TOOL_CATALOGUE],
     }
 
@@ -1040,8 +1601,14 @@ async def list_tools() -> dict[str, Any]:
 
 @app.get("/api/models")
 async def model_config() -> dict[str, str]:
-    """Return configured model IDs only; never expose secrets."""
-    return {"chat_model": CHAT_MODEL, "transcription_model": WHISPER_MODEL, "tts_model": TTS_MODEL}
+    return {
+        "chat_model": CHAT_MODEL,
+        "transcription_model": WHISPER_MODEL,
+        "tts_model": TTS_MODEL,
+        "openrouter_model": OPENROUTER_CHAT_MODEL,
+        "gemini_model": GEMINI_CHAT_MODEL,
+        "provider_order": ",".join(PROVIDER_ORDER),
+    }
 
 
 @app.post("/api/chat")
@@ -1056,31 +1623,30 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
         messages.append({"role": item.role, "content": item.content})
     messages.append({"role": "user", "content": request.message.strip()})
     try:
-        # Deterministic data tools run in our backend. This is more reliable than
-        # requiring the LLM provider to emit a function call for simple requests.
+        # Deterministic data tools run in our backend. More reliable than LLM function calling.
         if request.mode == "assistant" and tool_mode in {"weather", "air", "currency", "time", "units", "calculator"}:
             tool_name, result, clarification = _extract_direct_tool(request.message, tool_mode)
             if clarification:
-                return {"answer": clarification, "model": CHAT_MODEL, "tools_used": [], "tool_mode": tool_mode}
+                return {"answer": clarification, "model": "local", "tools_used": [], "tool_mode": tool_mode, "provider": "local"}
             if not tool_name or result is None:
                 raise HTTPException(status_code=422, detail="I couldn't understand the details needed for that tool. Please rephrase the request.")
             answer = _answer_from_direct_tool(messages, tool_mode, tool_name, result)
-            return {"answer": answer, "model": CHAT_MODEL, "tools_used": [tool_name], "tool_mode": tool_mode, "tool_result": result}
+            return {"answer": answer, "model": CHAT_MODEL, "tools_used": [tool_name], "tool_mode": tool_mode, "provider": "multi"}
 
-        # Groq's built-in browser_search is server-executed for GPT-OSS models.
+        # Groq's built-in browser_search is server-executed for supported models.
         if request.mode == "assistant" and tool_mode == "web":
             answer, tools_used, model_used = _run_chat_with_tools(messages, [BROWSER_SEARCH_TOOL], "required")
-            return {"answer": answer, "model": model_used, "tools_used": tools_used, "tool_mode": tool_mode}
+            return {"answer": answer, "model": model_used, "tools_used": tools_used, "tool_mode": tool_mode, "provider": "multi"}
 
         # Ordinary chat, translation and summarization do not need tools.
-        groq = require_groq()
-        completion = _create_chat_completion_with_fallback(
+        completion = create_chat_completion_with_fallback(
             messages=messages,
             max_completion_tokens=1400,
         )
-        answer = (completion.choices[0].message.content or "I couldn't prepare a response. Please try again.").strip()
-        model_used = getattr(completion, "model", None) or CHAT_MODEL
-        return {"answer": answer, "model": model_used, "tools_used": [], "tool_mode": tool_mode}
+        answer = (completion.get("content") or "I couldn't prepare a response. Please try again.").strip()
+        model_used = completion.get("model", CHAT_MODEL) or CHAT_MODEL
+        provider_used = completion.get("provider", "groq")
+        return {"answer": answer, "model": model_used, "tools_used": [], "tool_mode": tool_mode, "provider": provider_used}
     except HTTPException:
         raise
     except Exception as exc:
@@ -1089,31 +1655,16 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
 
 @app.post("/api/speech")
 async def speech(request: SpeechRequest) -> Response:
-    """Generate one expressive English speech segment; frontend chunks to <=190 chars."""
-    groq = require_groq()
     try:
-        audio = groq.audio.speech.create(
-            model=TTS_MODEL,
-            voice=request.voice,
-            input=request.text,
-            response_format="wav",
-        )
-        content = getattr(audio, "content", None)
-        if content is None and hasattr(audio, "read"):
-            content = audio.read()
-        if not content:
-            raise RuntimeError("TTS provider returned an empty audio response.")
-        return Response(content=content, media_type="audio/wav", headers={"Cache-Control": "no-store"})
-    except HTTPException:
-        raise
+        audio_bytes = create_tts(request.text, request.voice, request.language)
     except Exception as exc:
         raise _provider_error(exc) from exc
+    return Response(content=audio_bytes, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/transcribe")
 @app.post("/transcribe", include_in_schema=False)
 async def transcribe(audio: UploadFile = File(...)) -> dict[str, str]:
-    groq = require_groq()
     allowed_extensions = {".webm", ".wav", ".mp3", ".m4a", ".ogg", ".flac", ".mp4", ".mpeg", ".mpga"}
     filename = Path(audio.filename or "recording.webm").name
     extension = Path(filename).suffix.lower()
@@ -1125,10 +1676,7 @@ async def transcribe(audio: UploadFile = File(...)) -> dict[str, str]:
     if len(content) > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail=f"Audio is too large. Maximum upload is {MAX_AUDIO_BYTES // (1024 * 1024)} MB.")
     try:
-        result, model_used = _create_transcription_with_fallback(
-            groq, filename, content
-        )
-        transcript = (getattr(result, "text", "") or "").strip()
+        transcript, model_used = create_transcription_with_fallback(filename, content)
         if not transcript:
             raise HTTPException(status_code=422, detail="No speech was detected in that audio.")
         return {"transcript": transcript, "model": model_used}
@@ -1139,8 +1687,7 @@ async def transcribe(audio: UploadFile = File(...)) -> dict[str, str]:
     finally:
         await audio.close()
 
-# Serve the built React app from the same HTTPS origin in the Render deployment.
-# API routes are declared above this catch-all, so /api endpoints keep working.
+
 @app.get("/{requested_path:path}", include_in_schema=False)
 async def frontend_files(requested_path: str):
     if requested_path == "api" or requested_path.startswith("api/"):
@@ -1155,4 +1702,3 @@ async def frontend_files(requested_path: str):
     if index_file.is_file():
         return FileResponse(index_file)
     raise HTTPException(status_code=404, detail="Frontend file not found.")
-

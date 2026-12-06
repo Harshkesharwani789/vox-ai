@@ -21,18 +21,24 @@ import { getHealth, sendChat, synthesizeSpeech, transcribeAudio } from './api.js
 
 const STORAGE_KEY = 'vox-ai-conversation-v3';
 
+// Kokoro (local, free) voices. The backend maps the selected gender to the
+// spoken language's Kokoro voice, so these ids are also used for Hindi,
+// Spanish, French, Japanese, etc. translations.
 const NEURAL_VOICES = {
   female: [
-    { id: 'autumn', label: 'Autumn — warm' },
-    { id: 'diana', label: 'Diana — clear' },
-    { id: 'hannah', label: 'Hannah — expressive' },
+    { id: 'af_heart', label: 'Heart — warm' },
+    { id: 'af_bella', label: 'Bella — bright' },
+    { id: 'af_sarah', label: 'Sarah — clear' },
   ],
   male: [
-    { id: 'austin', label: 'Austin — friendly' },
-    { id: 'daniel', label: 'Daniel — calm' },
-    { id: 'troy', label: 'Troy — conversational' },
+    { id: 'am_michael', label: 'Michael — friendly' },
+    { id: 'am_adam', label: 'Adam — calm' },
+    { id: 'am_echo', label: 'Echo — conversational' },
   ],
 };
+
+// Languages Kokoro can speak. Anything else uses device voices.
+const KOKORO_LANGUAGES = new Set(['en', 'hi', 'es', 'fr', 'it', 'pt', 'ja', 'zh']);
 
 const MODES = [
   { id: 'assistant', label: 'Assistant', description: 'Ask anything and get a spoken answer.' },
@@ -90,7 +96,7 @@ function cleanTextForSpeech(value) {
     .trim();
 }
 
-// Orpheus accepts at most 200 characters per request. Keep each chunk below 185.
+// The speech endpoint accepts at most 200 characters per request. Keep each chunk below 185.
 function splitSpeechText(value, maxLength = 185) {
   const clean = cleanTextForSpeech(value);
   if (!clean) return [];
@@ -183,8 +189,8 @@ export default function App() {
   const [sdkReady, setSdkReady] = useState(true);
   const [voiceReplies, setVoiceReplies] = useState(true);
   const [voiceGender, setVoiceGender] = useState(() => localStorage.getItem('vox-ai-voice-gender') === 'male' ? 'male' : 'female');
-  const [neuralVoice, setNeuralVoice] = useState(() => localStorage.getItem('vox-ai-neural-voice') || 'autumn');
-  const [voiceEngine, setVoiceEngine] = useState(() => localStorage.getItem('vox-ai-voice-engine') || 'system');
+  const [neuralVoice, setNeuralVoice] = useState(() => localStorage.getItem('vox-ai-neural-voice') || 'af_heart');
+  const [voiceEngine, setVoiceEngine] = useState(() => localStorage.getItem('vox-ai-voice-engine') || 'neural');
   const [browserVoices, setBrowserVoices] = useState([]);
   const [analyser, setAnalyser] = useState(null);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -216,8 +222,17 @@ export default function App() {
     try {
       const health = await getHealth();
       setApiState('online');
-      setProviderReady(Boolean(health.provider_configured));
-      setSdkReady(health.sdk_installed !== false);
+      // Multi-provider health: ready if any provider is usable. Fall back to
+      // the per-provider map for older/newer backends without the flat flag.
+      const providerEntries = Object.values(health.providers || {});
+      setProviderReady(Boolean(
+        health.provider_configured
+        ?? providerEntries.some((provider) => provider?.available || provider?.configured),
+      ));
+      // sdk_installed may be a boolean (old schema) or a per-SDK map (new).
+      setSdkReady(typeof health.sdk_installed === 'object' && health.sdk_installed !== null
+        ? Object.values(health.sdk_installed).some(Boolean)
+        : health.sdk_installed !== false);
     } catch {
       setApiState('offline');
       setProviderReady(false);
@@ -243,7 +258,7 @@ export default function App() {
 
   useEffect(() => {
     const allowed = NEURAL_VOICES[voiceGender].some((voice) => voice.id === neuralVoice);
-    if (!allowed) setNeuralVoice(voiceGender === 'female' ? 'autumn' : 'troy');
+    if (!allowed) setNeuralVoice(voiceGender === 'female' ? 'af_heart' : 'am_michael');
   }, [voiceGender, neuralVoice]);
 
   useEffect(() => {
@@ -318,13 +333,14 @@ export default function App() {
     const token = playbackTokenRef.current;
     setStatus('speaking');
 
-    const useNeuralEnglish = voiceEngine === 'neural' && language.toLowerCase().startsWith('en');
-    if (useNeuralEnglish) {
+    const languageCode = language.split('-')[0].toLowerCase();
+    const useKokoro = voiceEngine === 'neural' && KOKORO_LANGUAGES.has(languageCode);
+    if (useKokoro) {
       try {
         const chunks = splitSpeechText(cleanText);
         for (const chunk of chunks) {
           if (token !== playbackTokenRef.current) return;
-          const audioBlob = await synthesizeSpeech(chunk, neuralVoice);
+          const audioBlob = await synthesizeSpeech(chunk, neuralVoice, language);
           if (token !== playbackTokenRef.current) return;
 
           const objectUrl = URL.createObjectURL(audioBlob);
@@ -352,7 +368,7 @@ export default function App() {
         if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
         audioUrlRef.current = null;
         playbackResolveRef.current = null;
-        setError(`${speechError.message || 'Neural voice failed.'} Switching to your device voice.`);
+        setError(`${speechError.message || 'Kokoro voice failed.'} Switching to your device voice.`);
       }
     }
 
@@ -367,7 +383,6 @@ export default function App() {
     utterance.rate = 0.94;
     utterance.pitch = voiceGender === 'female' ? 1.04 : 0.92;
 
-    const languageCode = language.split('-')[0].toLowerCase();
     const candidates = browserVoices.filter((voice) => voice.lang?.toLowerCase().startsWith(languageCode));
     const genderHints = voiceGender === 'female'
       ? ['female', 'woman', 'samantha', 'victoria', 'karen', 'moira', 'tessa', 'zira', 'ava', 'susan', 'allison']
@@ -678,7 +693,7 @@ export default function App() {
             <select value={voiceGender} onChange={(event) => {
               const nextGender = event.target.value;
               setVoiceGender(nextGender);
-              setNeuralVoice(nextGender === 'female' ? 'autumn' : 'troy');
+              setNeuralVoice(nextGender === 'female' ? 'af_heart' : 'am_michael');
             }}>
               <option value="female">Female</option>
               <option value="male">Male</option>
@@ -695,11 +710,11 @@ export default function App() {
           <label>
             <span>VOICE ENGINE</span>
             <select value={voiceEngine} onChange={(event) => setVoiceEngine(event.target.value)}>
-              <option value="neural">Natural neural · English</option>
+              <option value="neural">Kokoro studio voice · free</option>
               <option value="system">Device voice · multilingual</option>
             </select>
           </label>
-          <small>{voiceEngine === 'neural' ? 'Expressive English voices. Usage-billed; Hindi and other languages use your Mac voice.' : 'Free multilingual voices installed on your Mac. Gender matching depends on available system voices.'}</small>
+          <small>{voiceEngine === 'neural' ? 'Free local Kokoro voices — natural and multilingual (also speaks translations). First use downloads the voice model once.' : 'Free multilingual voices installed on your Mac. Gender matching depends on available system voices.'}</small>
           <button type="button" className="test-voice-button" onClick={() => speak('Hello, I am VOX. How can I help you today?', 'en-IN')}>Test voice</button>
         </div>
 
@@ -810,16 +825,23 @@ export default function App() {
             <div>
               {!sdkReady ? (
                 <>
-                  <strong>Install the Groq Python package</strong>
+                  <strong>Install the backend Python packages</strong>
                   <p>Run <code>./start.sh</code> from the project folder, then press Recheck.</p>
                 </>
               ) : (
                 <>
                   <strong>Connect your AI key</strong>
-                  <p>Add <code>GROQ_API_KEY</code> to <code>backend/.env</code>, restart VOX, then press Recheck.</p>
+                  <p>Add <code>GROQ_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>GEMINI_API_KEY</code> (any one) to <code>backend/.env</code>, restart VOX, then press Recheck.</p>
                 </>
               )}
             </div>
+            <button
+              type="button"
+              className="recheck-button"
+              onClick={checkConnection}
+            >
+              Recheck
+            </button>
           </div>
         )}
 

@@ -1,14 +1,14 @@
-# VOX AI 3.1
+# VOX AI 3.2
 
-A personal voice assistant with a minimal graphite React interface, a FastAPI backend, Groq-powered chat and transcription, optional expressive English TTS, browser search, and deterministic live-data tools.
+A personal voice assistant with a minimal graphite React interface, a FastAPI backend, multi-provider AI chat (Groq → OpenRouter → Gemini), transcription, optional expressive English TTS, browser search, and deterministic live-data tools.
 
 ## Features
 
 - React + Vite interface with microphone capture and audio waveform.
 - Assistant, translation, and transcription modes.
-- Device speech synthesis by default (free; depends on voices available in the browser/macOS).
-- Optional Orpheus English neural speech with six named voice personas. The UI defaults to Device voice to avoid TTS billing.
+- **Kokoro TTS by default**: free, natural, local voices (assistant replies *and* translations) in English, Hindi, Spanish, French, Italian, Portuguese, Japanese and Chinese. Runs entirely on your machine — no API key or per-character billing. Groq Orpheus (English) and browser device voices remain as fallbacks.
 - Markdown cleanup before speech playback.
+- **Multi-provider LLM with automatic fallback:** Groq → OpenRouter → Gemini. If one provider hits rate limits, quota exhaustion, or model unavailability, the request transparently falls back to the next.
 - Groq Whisper transcription with model fallback.
 - Groq GPT-OSS chat fallback to configured models.
 - Groq built-in Browser Search for latest web/news requests (only supported GPT-OSS models).
@@ -20,11 +20,14 @@ A personal voice assistant with a minimal graphite React interface, a FastAPI ba
 
 ## Requirements for local development
 
-- Python 3.10+
+- Python 3.10+ (3.12 recommended: Kokoro TTS requires 3.10–3.12; `start.sh` picks it automatically)
 - Node.js 20+ and npm
-- A Groq API key for AI chat, Whisper transcription, Browser Search, and optional Orpheus voice.
+- At least one LLM provider API key: **Groq** (recommended), **OpenRouter**, or **Gemini**.
+  - Groq: <https://console.groq.com/keys>
+  - OpenRouter: <https://openrouter.ai/keys>
+  - Gemini: <https://aistudio.google.com/apikey>
 
-Create a Groq key at <https://console.groq.com/keys>.
+Set `LLM_PROVIDER_ORDER` in `backend/.env` to control fallback order (default: `groq,openrouter,gemini`).
 
 ## Run locally on macOS
 
@@ -81,16 +84,36 @@ Open <http://127.0.0.1:5173>.
 See `backend/.env.example`. Important values:
 
 ```env
+# LLM provider fallback order: groq, openrouter, gemini
+LLM_PROVIDER_ORDER=groq,openrouter,gemini
+
+# Groq
 GROQ_API_KEY=
 GROQ_CHAT_MODEL=openai/gpt-oss-20b
 GROQ_FALLBACK_CHAT_MODELS=openai/gpt-oss-120b,qwen/qwen3.8-27b
+
+# OpenRouter
+OPENROUTER_API_KEY=
+OPENROUTER_CHAT_MODEL=openai/gpt-oss-20b
+OPENROUTER_FALLBACK_MODELS=anthropic/claude-3-haiku,meta-llama/llama-3.1-8b-instruct
+
+# Gemini
+GEMINI_API_KEY=
+GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
+GEMINI_FALLBACK_MODELS=gemini-flash-latest
+
+# Transcription (Groq only)
 GROQ_WHISPER_MODEL=whisper-large-v3-turbo
 GROQ_FALLBACK_WHISPER_MODELS=whisper-large-v3
+
+# Speech (Kokoro local TTS first, Groq Orpheus English fallback)
+KOKORO_TTS_ENABLED=true
+TTS_PROVIDER_ORDER=kokoro,groq
 GROQ_TTS_MODEL=canopylabs/orpheus-v1-english
 MAX_AUDIO_BYTES=26214400
 ```
 
-Fallback models are attempted only after rate-limit, transient server, or unavailable-model failures. Browser Search fallback is restricted to Groq's supported GPT-OSS models. Model switching cannot bypass an organization-wide quota or account-level daily cap. Alternative models may have different account access and pricing.
+Provider fallback is attempted on rate-limit (429), authentication (401/403), server errors (5xx), model-not-found, or unavailable-model failures. Browser Search fallback is restricted to Groq's supported GPT-OSS models because only Groq offers built-in browser search. Model switching cannot bypass an organization-wide quota or account-level daily cap. Alternative models may have different account access and pricing.
 
 ## Available tools
 
@@ -123,7 +146,7 @@ Example prompts:
 - `GET /api/models` — configured model IDs (never returns secrets).
 - `POST /api/chat` — assistant, translation, and summarization.
 - `POST /api/transcribe` — audio transcription.
-- `POST /api/speech` — optional Orpheus English text-to-speech.
+- `POST /api/speech` — Kokoro local TTS (Groq Orpheus English fallback).
 - `/docs` — interactive FastAPI documentation.
 
 ## Deploy free
@@ -138,7 +161,7 @@ Render free web services sleep after 15 minutes without traffic, take about one 
 
 - Hosting is free only within Render's published free-plan limits; it is not an uptime guarantee.
 - Groq Free tier has model/account-specific rate limits. Usage is not unlimited. Check your Groq Console usage and model access.
-- Groq lists Orpheus English TTS at $22 per million characters. Leave Device voice selected for free device-based speech.
+- Kokoro TTS is free and local (model downloads once, ~300 MB). Groq lists Orpheus English TTS at $22 per million characters; it is only used if Kokoro is unavailable.
 - Groq lists Whisper Large V3 Turbo at $0.04 per audio hour. Transcription may incur usage charges depending on account tier and included quota.
 - Groq chat models have published per-token prices on paid usage. Free-tier use remains subject to the free account's limits.
 - Open-Meteo public endpoints are used for weather and air-quality data. Review its terms and attribution requirements for your use case.
@@ -151,7 +174,7 @@ From project root:
 ```bash
 cd backend
 python -m pip install -r requirements.txt
-PYTHONPATH=. python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
 Tests cover tool routing, calculator safety, unit conversion, timezone handling, fallback model selection/retry, local tool result fallback, and API smoke tests. Network calls to Groq/Open-Meteo/Frankfurter are not made by the automated test suite.
@@ -161,9 +184,9 @@ Tests cover tool routing, calculator safety, unit conversion, timezone handling,
 ```text
 Browser (React + Vite locally; static Vite build when deployed)
   ├── microphone + waveform
-  ├── /api/chat       -> FastAPI -> Groq chat / Browser Search
+  ├── /api/chat       -> FastAPI -> Multi-provider LLM (Groq → OpenRouter → Gemini) / Browser Search
   ├── /api/transcribe -> FastAPI -> Groq Whisper (with model fallback)
-  ├── /api/speech     -> FastAPI -> optional Orpheus English TTS
+  ├── /api/speech     -> FastAPI -> Kokoro local TTS (Groq Orpheus fallback)
   └── device voice    -> Web Speech API (free)
 
 FastAPI local tools:
@@ -177,7 +200,7 @@ FastAPI local tools:
 
 - Push-to-talk is implemented; an always-listening Hey VOX wake word is not yet included.
 - No desktop control, file operations, messaging, purchasing, or other consequential actions are included.
-- Orpheus is English-only in this app. Other languages use installed device voices.
+- Kokoro needs Python 3.10–3.12 (`start.sh` prefers 3.12 and installs it automatically); on newer Pythons or the free Render deployment it is skipped and Groq/device voices are used. Kokoro has no German/Arabic pipeline, so those translations use device voices.
 - Device voice gender matching is best-effort because browser voice metadata varies by operating system.
 - Weather and air quality are model-based estimates, not guaranteed readings from the nearest regulatory station.
 - Conversations are not synchronized across devices or backed by a server database.

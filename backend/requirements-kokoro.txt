@@ -1,0 +1,7 @@
+# Optional local Kokoro TTS: free, natural, multilingual voices that run
+# entirely on this machine (no API key, no per-character billing).
+# Requires Python 3.10-3.12 (the kokoro package does not support 3.13+ yet).
+# start.sh installs this automatically; the Docker/Render deployment skips
+# it and falls back to Groq Orpheus / browser device voices.
+kokoro>=0.9.4,<1.0
+soundfile>=0.12.0,<1.0.0

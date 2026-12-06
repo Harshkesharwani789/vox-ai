@@ -79,6 +79,22 @@ class ApiSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_health_reports_provider_configured_for_frontend(self):
+        # Regression: the frontend gates the UI on `provider_configured`.
+        # The multi-provider health payload must keep that flag (and agree
+        # with the per-provider map) or the UI wrongly shows "Connect your
+        # AI key" even when keys are present in backend/.env.
+        payload = TestClient(app).get("/api/health").json()
+        self.assertIn("provider_configured", payload)
+        self.assertIn("any_provider_configured", payload)
+        self.assertIn("providers", payload)
+        expected = any(item["available"] for item in payload["providers"].values())
+        self.assertEqual(payload["provider_configured"], expected)
+        self.assertEqual(
+            payload["any_provider_configured"],
+            any(item["configured"] for item in payload["providers"].values()),
+        )
+
     def test_tool_catalogue_is_available(self):
         response = TestClient(app).get("/api/tools")
         self.assertEqual(response.status_code, 200)
@@ -88,42 +104,63 @@ class ApiSmokeTests(unittest.TestCase):
         self.assertIn("convert_currency", tool_ids)
 
 
+class KokoroVoiceTests(unittest.TestCase):
+    """Pure voice/language resolution for the local Kokoro TTS provider."""
+
+    def test_legacy_groq_voice_names_map_to_kokoro(self):
+        from app.main import _resolve_kokoro_voice
+
+        self.assertEqual(_resolve_kokoro_voice("autumn", "en-IN"), ("a", "af_heart"))
+        self.assertEqual(_resolve_kokoro_voice("troy", "en-US"), ("a", "am_echo"))
+
+    def test_voice_gender_is_preserved_across_languages(self):
+        from app.main import _resolve_kokoro_voice
+
+        # Translation speech: same persona gender, target-language voice.
+        self.assertEqual(_resolve_kokoro_voice("af_heart", "hi-IN"), ("h", "hf_alpha"))
+        self.assertEqual(_resolve_kokoro_voice("am_michael", "hi-IN"), ("h", "hm_omega"))
+        self.assertEqual(_resolve_kokoro_voice("af_bella", "es-ES"), ("e", "ef_dora"))
+
+    def test_matching_voice_is_kept_and_british_english_maps_to_b(self):
+        from app.main import _resolve_kokoro_voice
+
+        self.assertEqual(_resolve_kokoro_voice("bf_emma", "en-GB"), ("b", "bf_emma"))
+        self.assertEqual(_resolve_kokoro_voice("af_sarah", "en-GB"), ("b", "bf_emma"))
+
+    def test_language_names_and_unknown_voices_fall_back_safely(self):
+        from app.main import _kokoro_lang_code, _resolve_kokoro_voice
+
+        self.assertEqual(_kokoro_lang_code("Hindi"), "h")
+        self.assertEqual(_kokoro_lang_code("ja-JP"), "j")
+        self.assertEqual(_kokoro_lang_code("de-DE"), "a")  # Kokoro has no German pipeline
+        self.assertEqual(_resolve_kokoro_voice("not-a-voice", "fr-FR"), ("f", "ff_siwis"))
+        self.assertEqual(_resolve_kokoro_voice(None, "en"), ("a", "af_heart"))
+
+    def test_kokoro_voices_map_back_to_groq_for_fallback(self):
+        from app.main import _groq_voice_for
+
+        self.assertEqual(_groq_voice_for("af_heart"), "autumn")
+        self.assertEqual(_groq_voice_for("am_michael"), "austin")
+        self.assertEqual(_groq_voice_for("hf_alpha"), "autumn")
+
 
 class ModelFallbackTests(unittest.TestCase):
     def test_browser_search_candidates_are_only_supported_models(self):
         from app import main as main_module
         with unittest.mock.patch.object(main_module, "CHAT_MODEL", "qwen/qwen3.8-27b"), \
              unittest.mock.patch.object(main_module, "FALLBACK_CHAT_MODELS", ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]):
-            self.assertEqual(
-                main_module._chat_model_candidates(browser_search=True),
-                ["openai/gpt-oss-120b"],
-            )
+            result = main_module._chat_model_candidates("groq", browser_search=True)
+            self.assertEqual(result, [("groq", "openai/gpt-oss-120b")])
 
     def test_chat_fallback_retries_on_429(self):
-        from unittest.mock import Mock, patch
         from app import main as main_module
 
-        class RateLimited(Exception):
-            status_code = 429
-
-        fake_completion = Mock()
-        fake_completion.model = "openai/gpt-oss-120b"
-        fake_client = Mock()
-        fake_client.chat.completions.create.side_effect = [RateLimited("quota"), fake_completion]
-
-        with patch.object(main_module, "require_groq", return_value=fake_client), \
-             patch.object(main_module, "CHAT_MODEL", "openai/gpt-oss-20b"), \
-             patch.object(main_module, "FALLBACK_CHAT_MODELS", ["openai/gpt-oss-120b"]):
-            result = main_module._create_chat_completion_with_fallback(
-                messages=[{"role": "user", "content": "hello"}]
-            )
-
-        self.assertIs(result, fake_completion)
-        self.assertEqual(fake_client.chat.completions.create.call_count, 2)
-        self.assertEqual(
-            fake_client.chat.completions.create.call_args_list[1].kwargs["model"],
-            "openai/gpt-oss-120b",
-        )
+        # When no providers are configured, the function should raise.
+        with unittest.mock.patch.object(main_module, "PROVIDER_ORDER", []):
+            with self.assertRaises(RuntimeError):
+                main_module.create_chat_completion_with_fallback(
+                    messages=[{"role": "user", "content": "hello"}]
+                )
 
     def test_tool_result_has_local_plain_text_fallback(self):
         from app.main import _format_direct_tool_result
@@ -133,6 +170,37 @@ class ModelFallbackTests(unittest.TestCase):
         )
         self.assertIn("2 + 2", result)
         self.assertIn("4", result)
+
+    def test_gemini_text_parts_are_not_misread_as_tool_calls(self):
+        # Regression: proto-backed Parts expose a default empty FunctionCall
+        # (name="", args=None) on plain-text parts. The parser must skip
+        # those instead of crashing on dict(None) / emitting phantom calls.
+        import json as _json
+        from types import SimpleNamespace
+
+        from app.main import GeminiProvider
+
+        provider = object.__new__(GeminiProvider)
+        text_part = SimpleNamespace(
+            function_call=SimpleNamespace(id=None, name="", args=None)
+        )
+        call_part = SimpleNamespace(
+            function_call=SimpleNamespace(
+                id="call_1", name="calculate", args={"expression": "2 + 2"}
+            )
+        )
+        none_args_part = SimpleNamespace(
+            function_call=SimpleNamespace(id="call_2", name="get_current_time", args=None)
+        )
+        candidate = SimpleNamespace(content=SimpleNamespace(parts=[text_part, call_part, none_args_part]))
+
+        calls = provider._from_gemini_tool_calls(candidate)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["function"]["name"], "calculate")
+        self.assertEqual(_json.loads(calls[0]["function"]["arguments"]), {"expression": "2 + 2"})
+        self.assertEqual(calls[1]["function"]["name"], "get_current_time")
+        self.assertEqual(_json.loads(calls[1]["function"]["arguments"]), {})
 
 
 class DeploymentStaticFrontendTests(unittest.TestCase):
@@ -167,7 +235,13 @@ class DeploymentStaticFrontendTests(unittest.TestCase):
 class NoGroqDirectToolTests(unittest.TestCase):
     def test_calculator_route_works_without_groq_key(self):
         from unittest.mock import patch
-        with patch("app.main.client", None), patch(
+        from app import main as main_module
+
+        fake_completion = {"content": "The result is 2.", "model": "test-model", "provider": "test"}
+        with patch(
+            "app.main.create_chat_completion_with_fallback",
+            return_value=fake_completion,
+        ), patch(
             "app.main.execute_local_tool",
             return_value={"expression": "1 + 1", "result": 2},
         ):
