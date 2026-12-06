@@ -95,7 +95,7 @@ OPENROUTER_FALLBACK_MODELS = [
     item.strip()
     for item in os.getenv(
         "OPENROUTER_FALLBACK_MODELS",
-        "anthropic/claude-3-haiku,meta-llama/llama-3.1-8b-instruct",
+        "anthropic/claude-haiku-4.5,meta-llama/llama-3.3-70b-instruct",
     ).split(",")
     if item.strip()
 ]
@@ -400,15 +400,22 @@ class OpenRouterProvider(LLMProvider):
         if not self.available:
             raise RuntimeError("OpenRouter provider is not configured (missing OPENROUTER_API_KEY or openai package).")
         model_id = model or OPENROUTER_CHAT_MODEL
+        # browser_search is a Groq server-side tool. When the request
+        # includes it, this is a general-info query: drop function tools
+        # too (OpenAI-style models then answer directly or return empty,
+        # which triggers fallback) instead of chasing irrelevant tools.
+        # Explicit function-tool requests (no browser_search) keep theirs.
+        has_server_tool = any(t.get("type") != "function" for t in (tools or []))
+        function_tools = [] if has_server_tool else [t for t in (tools or []) if t.get("type") == "function"]
         args: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "max_tokens": max_completion_tokens,
         }
-        if tools is not None:
-            args["tools"] = tools
-        if tool_choice is not None:
-            args["tool_choice"] = tool_choice
+        if function_tools:
+            args["tools"] = function_tools
+            if tool_choice is not None:
+                args["tool_choice"] = tool_choice
         result = self.client.chat.completions.create(**args)
         return {
             "model": getattr(result, "model", None) or model_id,
@@ -443,24 +450,47 @@ class GeminiProvider(LLMProvider):
         if self.available:
             genai.configure(api_key=GEMINI_API_KEY)
 
+    @staticmethod
+    def _sanitize_gemini_schema(schema: Any) -> dict[str, Any]:
+        """Reduce a JSON Schema to the subset Gemini's Schema proto accepts.
+
+        Gemini rejects unknown fields (e.g. `minimum`, `maximum`, `default`)
+        with "Unknown field for Schema", so strip anything outside the
+        supported set, recursively.
+        """
+        if not isinstance(schema, dict):
+            return {}
+        cleaned: dict[str, Any] = {}
+        for key, value in schema.items():
+            if key == "properties" and isinstance(value, dict):
+                cleaned["properties"] = {
+                    name: GeminiProvider._sanitize_gemini_schema(prop)
+                    for name, prop in value.items()
+                }
+            elif key == "items" and isinstance(value, dict):
+                cleaned["items"] = GeminiProvider._sanitize_gemini_schema(value)
+            elif key in {"type", "description", "enum", "format", "nullable", "required", "title"}:
+                cleaned[key] = value
+        return cleaned
+
     def _to_gemini_tools(
         self, tools: list[dict[str, Any]] | None
     ) -> list[dict[str, Any]] | None:
         if not tools:
             return None
-        gemini_tools = []
+        declarations = []
         for tool in tools:
             if tool.get("type") == "function":
                 fn = tool["function"]
-                gemini_tools.append({
-                    "function_declarations": [{
-                        "name": fn["name"],
-                        "description": fn.get("description", ""),
-                        "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
-                    }]
+                declarations.append({
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "parameters": self._sanitize_gemini_schema(
+                        fn.get("parameters", {"type": "object", "properties": {}})
+                    ),
                 })
             # browser_search is Groq-specific; skip for Gemini.
-        return gemini_tools or None
+        return [{"function_declarations": declarations}] if declarations else None
 
     def _from_gemini_tool_calls(
         self, candidate: Any
@@ -610,6 +640,7 @@ def _should_fallback(exc: Exception) -> bool:
             "rate limit", "quota", "model_not_found", "model not found",
             "decommissioned", "model is unavailable", "unsupported model",
             "api key", "authentication", "invalid api key",
+            "tool_use_failed", "tool choice is none", "model called a tool",
         )
     )
 
@@ -673,6 +704,17 @@ def create_chat_completion_with_fallback(
                     max_completion_tokens=max_completion_tokens,
                     model=model_id,
                 )
+                # An empty reply with no tool calls is a failed generation,
+                # not a usable answer (e.g. GPT-OSS on OpenRouter stops after
+                # reasoning that it "must browse" when no search tool is
+                # offered). Fall through to the next model/provider.
+                if not (result.get("content") or "").strip() and not result.get("tool_calls"):
+                    last_error = RuntimeError(f"Model {model_id} returned an empty response")
+                    logger.warning(
+                        "Provider %s model %s returned an empty response; trying next.",
+                        model_provider, model_id,
+                    )
+                    continue
                 if len(attempted) > 1:
                     logger.warning("Fallback activated: %s", result.get("provider", model_provider))
                 return result
@@ -1274,6 +1316,21 @@ def _tools_for_request(mode: str, tool_mode: str | None) -> tuple[list[dict[str,
     return [BROWSER_SEARCH_TOOL, *FUNCTION_TOOLS], "auto"
 
 
+def _strip_tool_markup(text: str) -> str:
+    """Drop spurious tool-call markup some models emit as plain text.
+
+    Fallback models without a real search tool sometimes print
+    `<function_calls><invoke ...>` into their reply. Truncate from the
+    first such marker so markup never reaches the user/TTS.
+    """
+    markers = ("<function_calls>", "<function_call>", "<invoke name=")
+    cuts = [idx for idx in (text.find(marker) for marker in markers) if idx != -1]
+    if not cuts:
+        return text
+    cleaned = text[: min(cuts)].rstrip()
+    return cleaned or text
+
+
 def _run_chat_with_tools(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
@@ -1305,7 +1362,7 @@ def _run_chat_with_tools(
             answer = assistant_message_content or "I couldn't prepare a response. Please try again."
             if "browser_search" not in tools_used and re.search(r"〖\d+†|【\d+†|\[\d+\]", answer):
                 tools_used.append("browser_search")
-            return answer.strip(), list(dict.fromkeys(tools_used)), f"{provider_used}:{model_used}"
+            return _strip_tool_markup(answer).strip(), list(dict.fromkeys(tools_used)), f"{provider_used}:{model_used}"
 
         running_messages.append({
             "role": "assistant",
@@ -1643,7 +1700,18 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
             answer, tools_used, model_used = _run_chat_with_tools(messages, [BROWSER_SEARCH_TOOL], "required")
             return {"answer": answer, "model": model_used, "tools_used": tools_used, "tool_mode": tool_mode, "provider": "multi"}
 
-        # Ordinary chat, translation and summarization do not need tools.
+        # Ordinary assistant chat is tool-enabled ("auto"): models like
+        # GPT-OSS try to call browser_search for entity/current-info
+        # questions, and Groq rejects the request outright when no tools
+        # are offered ("Tool choice is none, but model called a tool").
+        # Offering the tools lets the model search/call or just answer.
+        if request.mode == "assistant":
+            tools, tool_choice = _tools_for_request(request.mode, tool_mode)
+            answer, tools_used, model_used = _run_chat_with_tools(messages, tools, tool_choice)
+            provider_used = model_used.split(":", 1)[0] if ":" in model_used else "groq"
+            return {"answer": answer, "model": model_used, "tools_used": tools_used, "tool_mode": tool_mode, "provider": provider_used}
+
+        # Translation and summarization do not need tools.
         completion = create_chat_completion_with_fallback(
             messages=messages,
             max_completion_tokens=1400,

@@ -202,6 +202,93 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(calls[1]["function"]["name"], "get_current_time")
         self.assertEqual(_json.loads(calls[1]["function"]["arguments"]), {})
 
+    def test_gemini_tools_strip_unsupported_schema_fields(self):
+        # Regression: Gemini rejects "Unknown field for Schema: minimum" when
+        # OpenAI-style schemas (minimum/maximum/default) are passed through.
+        from app.main import FUNCTION_TOOLS, GeminiProvider
+
+        provider = object.__new__(GeminiProvider)
+        converted = provider._to_gemini_tools(FUNCTION_TOOLS)
+        self.assertIsNotNone(converted)
+        self.assertEqual(len(converted), 1)  # one merged declarations block
+        declarations = converted[0]["function_declarations"]
+        self.assertEqual(len(declarations), len(FUNCTION_TOOLS))
+
+        def keys_deep(obj):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    yield key
+                    yield from keys_deep(value)
+            elif isinstance(obj, list):
+                for item in obj:
+                    yield from keys_deep(item)
+
+        all_keys = set(keys_deep(declarations))
+        self.assertNotIn("minimum", all_keys)
+        self.assertNotIn("maximum", all_keys)
+        self.assertNotIn("default", all_keys)
+
+    def test_empty_completion_falls_back_to_next_provider(self):
+        # Regression ("tell me about Newton School of Technology"): Groq
+        # errored, OpenRouter returned finish=stop with empty content, and
+        # the empty reply was accepted. Empty + no tool calls must retry.
+        from app import main as main_module
+
+        class FakeProvider:
+            available = True
+
+            def __init__(self, result):
+                self.result = result
+                self.calls = 0
+
+            def chat_completion(self, **kwargs):
+                self.calls += 1
+                return dict(self.result)
+
+        empty = FakeProvider({"content": "", "tool_calls": [], "model": "m", "provider": "groq"})
+        good = FakeProvider({"content": "Here is the answer.", "tool_calls": [], "model": "g", "provider": "gemini"})
+        with unittest.mock.patch.dict(main_module._PROVIDERS, {"groq": empty, "gemini": good}), \
+             unittest.mock.patch.object(main_module, "PROVIDER_ORDER", ["groq", "gemini"]):
+            result = main_module.create_chat_completion_with_fallback(
+                messages=[{"role": "user", "content": "hello"}]
+            )
+        self.assertEqual(result["content"], "Here is the answer.")
+        self.assertGreaterEqual(empty.calls, 1)
+        self.assertEqual(good.calls, 1)
+
+    def test_ordinary_chat_offers_tools_to_the_model(self):
+        # Regression: ordinary chat sent no tools, so GPT-OSS tried to call
+        # browser_search anyway and Groq returned a 400. The model must be
+        # offered the tool catalogue with tool_choice="auto".
+        from unittest.mock import patch
+
+        captured = {}
+
+        def fake_completion(**kwargs):
+            captured.update(kwargs)
+            return {"content": "Newton School of Technology is ...", "model": "m", "provider": "groq", "tool_calls": []}
+
+        with patch("app.main.create_chat_completion_with_fallback", side_effect=fake_completion):
+            response = TestClient(app).post(
+                "/api/chat",
+                json={
+                    "message": "tell me about newton school of technology",
+                    "mode": "assistant",
+                    "target_language": "Hindi",
+                    "history": [],
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(captured.get("tools"))
+        self.assertEqual(captured.get("tool_choice"), "auto")
+
+    def test_tool_markup_is_stripped_from_answers(self):
+        from app.main import _strip_tool_markup
+
+        raw = 'Let me search.\n<function_calls><invoke name="browser_search"></invoke></function_calls>'
+        self.assertEqual(_strip_tool_markup(raw), "Let me search.")
+        self.assertEqual(_strip_tool_markup("Clean answer."), "Clean answer.")
+
 
 class DeploymentStaticFrontendTests(unittest.TestCase):
     def test_static_frontend_is_served_without_hiding_api_routes(self):

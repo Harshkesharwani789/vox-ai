@@ -95,7 +95,7 @@ GROQ_FALLBACK_CHAT_MODELS=openai/gpt-oss-120b,qwen/qwen3.8-27b
 # OpenRouter
 OPENROUTER_API_KEY=
 OPENROUTER_CHAT_MODEL=openai/gpt-oss-20b
-OPENROUTER_FALLBACK_MODELS=anthropic/claude-3-haiku,meta-llama/llama-3.1-8b-instruct
+OPENROUTER_FALLBACK_MODELS=anthropic/claude-haiku-4.5,meta-llama/llama-3.3-70b-instruct
 
 # Gemini
 GEMINI_API_KEY=
