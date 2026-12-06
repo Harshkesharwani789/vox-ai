@@ -1,94 +1,283 @@
-# VOX AI 3.2
+# VOX AI
 
-A personal voice assistant with a minimal graphite React interface, a FastAPI backend, multi-provider AI chat (Groq → OpenRouter → Gemini), transcription, optional expressive English TTS, browser search, and deterministic live-data tools.
+### A personal AI voice assistant with multi-model fallback, local neural text-to-speech, and real-time tools.
+
+VOX is a voice assistant I built using React and FastAPI. It brings AI conversations, speech recognition, voice generation, translation, and live information into a single application.
+
+One of the main goals was to avoid depending on a single AI model or an external voice API. VOX can switch between configured AI models and providers when requests fail, while its default Kokoro speech engine generates voices locally on the machine.
+
+It also includes backend tools for tasks such as weather, currency conversion, calculations, time, and unit conversion. These tools don't need an LLM to execute, so they can continue working even when AI provider quotas are exhausted.
+
+---
 
 ## Features
 
-- React + Vite interface with microphone capture and audio waveform.
-- Assistant, translation, and transcription modes.
-- **Kokoro TTS by default**: free, natural, local voices (assistant replies *and* translations) in English, Hindi, Spanish, French, Italian, Portuguese, Japanese and Chinese. Runs entirely on your machine — no API key or per-character billing. Groq Orpheus (English) and browser device voices remain as fallbacks.
-- Markdown cleanup before speech playback.
-- **Multi-provider LLM with automatic fallback:** Groq → OpenRouter → Gemini. If one provider hits rate limits, quota exhaustion, or model unavailability, the request transparently falls back to the next.
-- Groq Whisper transcription with model fallback.
-- Groq GPT-OSS chat fallback to configured models.
-- Groq built-in Browser Search for latest web/news requests (only supported GPT-OSS models).
-- Current weather, multi-day forecast, air quality, timezone-aware time, reference currency conversion, calculator, and unit conversion.
-- Deterministic tools run in the backend directly. If the LLM quota is unavailable, weather/calculator/etc. can still return a factual locally formatted result.
-- Conversation history stored in browser localStorage.
-- Health endpoint, tool catalogue, and Swagger API docs.
-- Docker deployment that serves the frontend and API from one HTTPS origin.
+### 1. Multi-provider AI with automatic fallback
 
-## Requirements for local development
+VOX supports three AI providers:
 
-- Python 3.10+ (3.12 recommended: Kokoro TTS requires 3.10–3.12; `start.sh` picks it automatically)
-- Node.js 20+ and npm
-- At least one LLM provider API key: **Groq** (recommended), **OpenRouter**, or **Gemini**.
-  - Groq: <https://console.groq.com/keys>
-  - OpenRouter: <https://openrouter.ai/keys>
-  - Gemini: <https://aistudio.google.com/apikey>
+- Groq
+- OpenRouter
+- Google Gemini
 
-Set `LLM_PROVIDER_ORDER` in `backend/.env` to control fallback order (default: `groq,openrouter,gemini`).
+It doesn't rely on just one configured model. There are two levels of fallback:
 
-## Run locally on macOS
+**Model-level fallback**
 
-1. Extract the ZIP and open the project root (`vox-ai`) in VS Code or Antigravity.
-2. Create the local environment file:
+When a model becomes unavailable or encounters a supported failure, VOX can try another configured model from the same provider.
 
-   ```bash
-   cp backend/.env.example backend/.env
-   ```
+**Provider-level fallback**
 
-3. Add your real key to `backend/.env`:
+When the configured models for a provider cannot handle the request, VOX moves to the next provider in the configured priority order.
 
-   ```env
-   GROQ_API_KEY=gsk_your_actual_key
-   ```
+For example:
 
-4. From the project root, run:
-
-   ```bash
-   chmod +x start.sh
-   ./start.sh
-   ```
-
-5. Open <http://127.0.0.1:5173>.
-6. Keep the terminal open. Press `Ctrl+C` to stop both services.
-
-The launcher creates `backend/.venv`, installs Python dependencies, installs npm dependencies, and starts FastAPI and Vite.
-
-## Manual local start
-
-Backend terminal:
-
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env  # only if backend/.env does not exist
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```text
+User request
+     |
+     v
+  Groq
+     |
+     v
+ Primary model
+     |
+   Failed?
+     |
+     v
+ Try Groq fallback models
+     |
+   Failed?
+     |
+     v
+ OpenRouter
+     |
+     v
+ Try configured models
+     |
+   Failed?
+     |
+     v
+  Gemini
+     |
+     v
+ Try configured models
+     |
+     v
+  Response
 ```
 
-Frontend terminal:
+The fallback sequence can be changed through environment variables.
 
-```bash
-cd frontend
-npm install
-npm run dev
+VOX attempts fallback for supported failures, including rate limits, authentication errors, server errors, and unavailable models.
+
+This doesn't bypass account-level quotas, provider restrictions, or billing limits.
+
+### 2. Kokoro TTS — local voice generation
+
+<text>This is one of the main parts of VOX.</text>
+
+Instead of relying on a paid text-to-speech API for every response, VOX uses **Kokoro as its default TTS engine**.
+
+Kokoro generates speech locally, so assistant responses and translations can be converted into audio without sending the text to a separate TTS service.
+
+What it supports:
+
+- Natural-sounding neural speech.
+- Multiple available voice styles.
+- English, Hindi, Spanish, French, Italian, Portuguese, Japanese, and Chinese.
+- Speech generation for both assistant replies and translations.
+- No separate TTS API key or per-character billing.
+
+The model is downloaded once and runs locally. Its model files require approximately 300 MB of storage.
+
+**Voice fallback system**
+
+```text
+       Text response
+             |
+             v
+        Kokoro TTS
+             |
+       Available?
+          /   \
+        Yes    No
+         |      |
+         v      v
+      Audio   Groq Orpheus
+                   |
+               Available?
+                /     \
+              Yes      No
+               |        |
+               v        v
+            Audio   Browser Device
+                      Voice
 ```
 
-Open <http://127.0.0.1:5173>.
+Groq Orpheus provides an English speech fallback, while browser device voices provide another option when the preferred engines are unavailable.
 
-## Configuration
+Kokoro is preferred for local development. On unsupported Python versions and the free Render deployment, it is skipped and the fallback voice is used.
 
-See `backend/.env.example`. Important values:
+### 3. Speech recognition
+
+VOX supports microphone-based speech input through the browser.
+
+- Record audio directly from the interface.
+- Send audio to the FastAPI backend.
+- Convert speech into text using Groq Whisper.
+- Automatically try configured Whisper fallback models when needed.
+- Use the resulting transcription in the assistant or translation workflow.
+
+Configured Whisper models:
 
 ```env
-# LLM provider fallback order: groq, openrouter, gemini
+GROQ_WHISPER_MODEL=whisper-large-v3-turbo
+GROQ_FALLBACK_WHISPER_MODELS=whisper-large-v3
+```
+
+### 4. Assistant, translation and transcription modes
+
+The interface provides three working modes:
+
+| Mode | Purpose |
+|---|---|
+| Assistant | Have conversations and ask questions using AI |
+| Translation | Translate text and listen to the translated response |
+| Transcription | Convert spoken audio into text |
+
+Assistant and translation responses can be played through the configured speech engine.
+
+### 5. Backend tools that don't depend on an LLM
+
+Another design decision was to keep predictable operations outside the AI conversation pipeline.
+
+VOX implements dedicated backend functions for these tasks.
+
+| Tool | Functionality | Provider |
+|---|---|---|
+| Browser Search | Search current web information and news | Groq Browser Search |
+| Current Weather | Retrieve current weather | Open-Meteo |
+| Weather Forecast | Forecast up to seven days | Open-Meteo |
+| Air Quality | AQI and pollutant estimates | Open-Meteo CAMS |
+| Currency Conversion | Convert currencies using reference rates | Frankfurter |
+| Current Time | Timezone-aware time | Python zoneinfo |
+| Calculator | Safe mathematical calculations | Local Python |
+| Unit Conversion | Length, mass, temperature, volume and speed | Local Python |
+
+These tools execute in the backend rather than relying on the LLM to calculate or invent an answer.
+
+For example, a calculator request can still return a result even when Groq, OpenRouter, and Gemini are unavailable.
+
+Browser Search is a special case: it uses Groq's built-in search functionality and is restricted to supported GPT-OSS models.
+
+---
+
+## Tech Stack
+
+| Component | Technology |
+|---|---|
+| Frontend | React, Vite |
+| Backend | Python, FastAPI |
+| AI providers | Groq, OpenRouter, Gemini |
+| Speech recognition | Groq Whisper |
+| Local TTS | Kokoro |
+| TTS fallback | Groq Orpheus, Web Speech API |
+| Audio capture | Browser Media APIs |
+| Weather and AQI | Open-Meteo |
+| Currency rates | Frankfurter |
+| Calculations | Python |
+| Deployment | Docker, Render |
+
+---
+
+## Architecture
+
+```text
+                       USER
+                         |
+                         v
+                 React + Vite UI
+                         |
+              +----------+----------+
+              |          |          |
+              v          v          v
+            Chat      Microphone  Audio Output
+              |          |          ^
+              v          v          |
+         FastAPI      Whisper       |
+              |          |          |
+     +--------+--------+ |          |
+     |        |        | |          |
+     v        v        v |          |
+   Groq   OpenRouter Gemini         |
+     |        |        |             |
+     +--------+--------+             |
+              |                      |
+       Model Fallback                |
+       Provider Fallback             |
+              |                      |
+              v                      |
+        Generated Response           |
+              |                      |
+              +----------------------+
+                         |
+                         v
+                    Kokoro TTS
+                         |
+                  Speech Fallback
+                         |
+                         v
+                    Audio Output
+
+
+             INDEPENDENT BACKEND TOOLS
+                         |
+          +--------------+--------------+
+          |              |              |
+          v              v              v
+       Weather        Currency      Calculator
+          |              |              |
+      Open-Meteo     Frankfurter    Local Python
+```
+
+---
+
+## Project Setup
+
+### Requirements
+
+- Python 3.10–3.12 (Python 3.12 recommended)
+- Node.js 20+
+- npm
+- At least one AI provider API key
+
+API keys:
+
+- [Groq Console](https://console.groq.com/keys)
+- [OpenRouter](https://openrouter.ai/keys)
+- [Google AI Studio](https://aistudio.google.com/apikey)
+
+### Clone the repository
+
+```bash
+git clone YOUR_REPOSITORY_URL
+cd vox-ai
+```
+
+### Configure the backend
+
+```bash
+cp backend/.env.example backend/.env
+```
+
+Add your API keys and configuration to `backend/.env`.
+
+```env
+# Provider priority
 LLM_PROVIDER_ORDER=groq,openrouter,gemini
 
 # Groq
-GROQ_API_KEY=
+GROQ_API_KEY=your_groq_api_key
 GROQ_CHAT_MODEL=openai/gpt-oss-20b
 GROQ_FALLBACK_CHAT_MODELS=openai/gpt-oss-120b,qwen/qwen3.8-27b
 
@@ -102,105 +291,138 @@ GEMINI_API_KEY=
 GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
 GEMINI_FALLBACK_MODELS=gemini-flash-latest
 
-# Transcription (Groq only)
+# Speech recognition
 GROQ_WHISPER_MODEL=whisper-large-v3-turbo
 GROQ_FALLBACK_WHISPER_MODELS=whisper-large-v3
 
-# Speech (Kokoro local TTS first, Groq Orpheus English fallback)
+# Speech generation
 KOKORO_TTS_ENABLED=true
 TTS_PROVIDER_ORDER=kokoro,groq
 GROQ_TTS_MODEL=canopylabs/orpheus-v1-english
-MAX_AUDIO_BYTES=26214400
 ```
 
-Provider fallback is attempted on rate-limit (429), authentication (401/403), server errors (5xx), model-not-found, or unavailable-model failures. Browser Search fallback is restricted to Groq's supported GPT-OSS models because only Groq offers built-in browser search. Model switching cannot bypass an organization-wide quota or account-level daily cap. Alternative models may have different account access and pricing.
+Only add the API keys for providers you intend to use.
 
-## Available tools
+### Start the application
 
-| Tool | Purpose | Data provider |
+From the project root:
+
+```bash
+chmod +x start.sh
+./start.sh
+```
+
+The launcher handles:
+
+- Python virtual environment creation.
+- Backend dependency installation.
+- Frontend npm dependency installation.
+- Starting the FastAPI server.
+- Starting the Vite development server.
+
+Open:
+
+```text
+http://127.0.0.1:5173
+```
+
+Keep the terminal running while using the application. Press `Ctrl+C` to stop both services.
+
+---
+
+## API Endpoints
+
+The FastAPI backend exposes:
+
+| Method | Endpoint | Description |
 |---|---|---|
-| `browser_search` | Current news, live web information, latest releases | Groq built-in Browser Search |
-| `get_current_weather` | Current model-based weather | Open-Meteo |
-| `get_weather_forecast` | Up to seven days | Open-Meteo |
-| `get_air_quality` | AQI and pollutant estimates | Open-Meteo CAMS |
-| `get_current_time` | Current time in timezone | Python `zoneinfo` |
-| `convert_currency` | Latest available reference FX rate | Frankfurter |
-| `calculate` | Safe arithmetic and common math functions | Local Python |
-| `convert_units` | Length, mass, temperature, volume, speed | Local Python |
+| GET | `/api/health` | Health and provider status |
+| GET | `/api/tools` | Available tool catalogue |
+| GET | `/api/models` | Configured model IDs |
+| POST | `/api/chat` | Assistant, translation and summarization |
+| POST | `/api/transcribe` | Audio transcription |
+| POST | `/api/speech` | Text-to-speech |
 
-Example prompts:
+Interactive API documentation:
 
-- "Search the web for the latest AI news. Distinguish the publication date and the date the event happened."
-- "What's the current weather in Sonipat, India?"
-- "Give me a five-day forecast for Delhi."
-- "What's the AQI in Delhi? Explain PM2.5."
-- "What time is it in London?"
-- "Convert 100 USD to INR using the latest reference rate."
-- "Calculate 18 percent GST on 45000, including the total."
-- "Convert 10 kilometres to miles."
+```text
+http://127.0.0.1:8000/docs
+```
 
-## API endpoints
+---
 
-- `GET /api/health` — service and provider health.
-- `GET /api/tools` — available tool catalogue.
-- `GET /api/models` — configured model IDs (never returns secrets).
-- `POST /api/chat` — assistant, translation, and summarization.
-- `POST /api/transcribe` — audio transcription.
-- `POST /api/speech` — Kokoro local TTS (Groq Orpheus English fallback).
-- `/docs` — interactive FastAPI documentation.
+## Running Tests
 
-## Deploy free
-
-The simplest free demo deployment is a **single Render Docker web service**. The Dockerfile builds React and packages it with FastAPI, so the app and API share one HTTPS URL and no separate CORS setup is necessary.
-
-Follow **`DEPLOY_FREE.md`** step by step. The guide uses GitHub + Render Blueprint so Render reads the included `render.yaml` and Dockerfile. `render.yaml` configures a Free Render web service and asks for `GROQ_API_KEY` as a secret.
-
-Render free web services sleep after 15 minutes without traffic, take about one minute to wake, and use ephemeral storage. This is suitable for a personal demo, not an always-on production assistant. The current chat history is stored locally in each browser.
-
-## Cost notes
-
-- Hosting is free only within Render's published free-plan limits; it is not an uptime guarantee.
-- Groq Free tier has model/account-specific rate limits. Usage is not unlimited. Check your Groq Console usage and model access.
-- Kokoro TTS is free and local (model downloads once, ~300 MB). Groq lists Orpheus English TTS at $22 per million characters; it is only used if Kokoro is unavailable.
-- Groq lists Whisper Large V3 Turbo at $0.04 per audio hour. Transcription may incur usage charges depending on account tier and included quota.
-- Groq chat models have published per-token prices on paid usage. Free-tier use remains subject to the free account's limits.
-- Open-Meteo public endpoints are used for weather and air-quality data. Review its terms and attribution requirements for your use case.
-- Frankfurter provides reference FX rates, not bank, remittance, or real-time trading quotes.
-
-## Tests
-
-From project root:
+Run the backend test suite:
 
 ```bash
 cd backend
+
 python -m pip install -r requirements.txt
+
 python -m unittest discover -s tests -v
 ```
 
-Tests cover tool routing, calculator safety, unit conversion, timezone handling, fallback model selection/retry, local tool result fallback, and API smoke tests. Network calls to Groq/Open-Meteo/Frankfurter are not made by the automated test suite.
+Tests cover tool routing, calculator safety, unit conversions, timezone handling, model fallback, retry logic, local tool execution, and API smoke tests.
 
-## Architecture
+The automated test suite does not make external requests to Groq, Open-Meteo, or Frankfurter.
 
-```text
-Browser (React + Vite locally; static Vite build when deployed)
-  ├── microphone + waveform
-  ├── /api/chat       -> FastAPI -> Multi-provider LLM (Groq → OpenRouter → Gemini) / Browser Search
-  ├── /api/transcribe -> FastAPI -> Groq Whisper (with model fallback)
-  ├── /api/speech     -> FastAPI -> Kokoro local TTS (Groq Orpheus fallback)
-  └── device voice    -> Web Speech API (free)
+---
 
-FastAPI local tools:
-  ├── weather / forecast / air quality -> Open-Meteo
-  ├── currency                       -> Frankfurter
-  ├── current time                    -> Python zoneinfo
-  └── calculator / unit conversion    -> Local Python
-```
+## Deployment
 
-## Current limitations
+VOX includes Docker deployment support.
 
-- Push-to-talk is implemented; an always-listening Hey VOX wake word is not yet included.
-- No desktop control, file operations, messaging, purchasing, or other consequential actions are included.
-- Kokoro needs Python 3.10–3.12 (`start.sh` prefers 3.12 and installs it automatically); on newer Pythons or the free Render deployment it is skipped and Groq/device voices are used. Kokoro has no German/Arabic pipeline, so those translations use device voices.
-- Device voice gender matching is best-effort because browser voice metadata varies by operating system.
-- Weather and air quality are model-based estimates, not guaranteed readings from the nearest regulatory station.
-- Conversations are not synchronized across devices or backed by a server database.
+The included Dockerfile builds the React frontend and serves it with FastAPI from a single service.
+
+For the free demo deployment, the project includes:
+
+- `Dockerfile`
+- `render.yaml`
+- `DEPLOY_FREE.md`
+
+Deployment instructions are available in `DEPLOY_FREE.md`.
+
+**Free hosting limitations**
+
+Render free services can sleep after 15 minutes of inactivity, and their local storage is ephemeral. Services can take around a minute to wake. Kokoro is skipped in this deployment configuration, so speech falls back to an available alternative.
+
+This setup is suitable for a personal demo, not an always-on production assistant.
+
+---
+
+## Current Limitations
+
+There are a few things VOX does not support yet:
+
+- It currently uses push-to-talk instead of an always-listening wake word.
+- No desktop application control or operating-system command execution.
+- Conversation history is stored in browser localStorage.
+- Conversations are not synchronized between devices.
+- Kokoro requires a compatible Python environment and local model dependencies.
+- Browser speech voices vary by operating system and browser.
+- Model fallback cannot bypass provider-wide quotas or account restrictions.
+- Weather and air-quality values are model-based estimates, not guaranteed measurements from the nearest regulatory station.
+
+---
+
+## Future Improvements
+
+Some areas I would like to work on next:
+
+- Wake-word detection for hands-free interaction.
+- Better voice interruption and playback controls.
+- Persistent conversation storage.
+- More voice customization.
+- Desktop integration.
+- Additional tools and assistant capabilities.
+
+---
+
+## License
+
+Add the license you choose for this project.
+
+---
+
+**VOX AI  — Built to explore multi-provider AI orchestration, local neural speech generation, and practical voice-driven applications.**
